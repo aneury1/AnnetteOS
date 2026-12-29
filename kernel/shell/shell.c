@@ -126,7 +126,9 @@ static void cmd_help(shell_session_t *sh) {
         "  help, about, clear, echo <text>        basic utilities\n"
         "  ls, cat <file>, rm <file>              files (initrd + ramfs)\n"
         "  run <prog> [args]                      run a userland program\n"
-        "  edit [file], open <app>                GUI editor / apps (terminal, about, net, video)\n"
+        "  curl [options] <http://host/path>      HTTP client example (run curl --help)\n"
+        "  browser [opts] [http://host/path]      tiny text web browser (run browser --help)\n"
+        "  edit [file], open <app> [url]          GUI editor / apps (terminal, about, net, video, browser)\n"
         "  gui, video [list], video set <WxH>     switch graphics modes (Bochs VBE / GRUB fb)\n"
         "  sysinfo, mem, date, uptime, lspci      system information\n"
         "  net [dhcp|static ...|ping <host>|dns <name>|arp <ip>|send <ip> <port> <text>]\n"
@@ -452,9 +454,45 @@ void shell_run_line(shell_session_t *sh, const char *line) {
         sh_printf(sh, "edit: opening %s in editor (Ctrl+S saves to ramfs)\n", g_editor_open_name);
     }
     else if (!strcmp(cmd, "open") || !strcmp(cmd, "app")) {
-        if (argc < 2) { sh_puts(sh, "usage: open <terminal|about|net|video|editor>\n"); return; }
+        if (argc < 2) { sh_puts(sh, "usage: open <terminal|about|net|video|editor|browser> [url]\n"); return; }
         if (!vinfo.graphics) { sh_puts(sh, "open: requires the GUI (run 'gui' first)\n"); return; }
-        gui_shell_open_app(argv[1]);
+        if (!strcmp(argv[1], "browser") || !strcmp(argv[1], "web")) {
+            const char *url = "";
+            if (argc >= 3) {
+                const char *q = line;
+                while (*q == ' ' || *q == '\t') q++;
+                while (*q && *q != ' ' && *q != '\t') q++; /* skip command */
+                while (*q == ' ' || *q == '\t') q++;
+                while (*q && *q != ' ' && *q != '\t') q++; /* skip app name */
+                while (*q == ' ' || *q == '\t') q++;
+                url = q;
+            }
+            gui_shell_open_browser(url);
+        } else {
+            gui_shell_open_app(argv[1]);
+        }
+    }
+    else if (!strcmp(cmd, "curl")) {
+        const char *args = "";
+        if (argc >= 2) {
+            const char *q = line;
+            while (*q == ' ' || *q == '\t') q++;
+            while (*q && *q != ' ' && *q != '\t') q++; /* skip command */
+            while (*q == ' ' || *q == '\t') q++;
+            args = q;
+        }
+        cmd_run(sh, "curl", args);
+    }
+    else if (!strcmp(cmd, "browser") || !strcmp(cmd, "web")) {
+        const char *args = "";
+        if (argc >= 2) {
+            const char *q = line;
+            while (*q == ' ' || *q == '\t') q++;
+            while (*q && *q != ' ' && *q != '\t') q++; /* skip command */
+            while (*q == ' ' || *q == '\t') q++;
+            args = q;
+        }
+        cmd_run(sh, "browser", args);
     }
     else if (!strcmp(cmd, "gui") || !strcmp(cmd, "startx") || !strcmp(cmd, "desktop")) {
         if (vinfo.graphics) sh_puts(sh, "Already running the desktop GUI.\n");

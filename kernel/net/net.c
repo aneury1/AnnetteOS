@@ -1,4 +1,5 @@
 #include "net.h"
+#include "tcp.h"
 #include "nic.h"
 #include "kernel.h"
 #include "string.h"
@@ -65,6 +66,7 @@ typedef struct {
 #define ETH_TYPE_IP  0x0800
 #define ETH_TYPE_ARP 0x0806
 #define IP_PROTO_ICMP 1
+#define IP_PROTO_TCP  6
 #define IP_PROTO_UDP  17
 
 net_info_t net;
@@ -193,7 +195,7 @@ int net_arp_resolve(uint32_t ip, uint8_t mac_out[6]) {
 
 /* ---------------- IPv4 ---------------- */
 static int ip_send(uint32_t dst_ip, uint8_t proto, const void *payload, uint16_t len) {
-    static uint8_t buf[1500];
+    uint8_t buf[1500];
     if (len > 1480) return -1;
     ip_hdr_t *ip = (ip_hdr_t *)buf;
     memset(ip, 0, sizeof(*ip));
@@ -236,6 +238,11 @@ static int udp_send_to(uint32_t dst_ip, uint16_t sport, uint16_t dport, const vo
 int net_udp_send(uint32_t ip, uint16_t sport, uint16_t dport, const void *data, uint16_t len) {
     if (!net.present || net.ip == 0) return -1;
     return udp_send_to(ip, sport, dport, data, len);
+}
+
+int net_ip_send(uint32_t dst_ip, uint8_t proto, const void *payload, uint16_t len) {
+    if (!net.present || net.ip == 0) return -1;
+    return ip_send(dst_ip, proto, payload, len);
 }
 
 /* ---------------- ICMP / ping ---------------- */
@@ -587,6 +594,7 @@ static void handle_ip(const uint8_t *eth_src, const uint8_t *p, uint16_t len) {
     uint16_t plen = (uint16_t)(total - ihl);
     if (ip.proto == IP_PROTO_ICMP) handle_icmp(src, payload, plen);
     else if (ip.proto == IP_PROTO_UDP) handle_udp(src, payload, plen);
+    else if (ip.proto == IP_PROTO_TCP) net_tcp_input(src, dst, payload, plen);
 }
 
 static void net_rx_frame(const uint8_t *frame, uint16_t len) {
@@ -606,6 +614,7 @@ static void net_rx_frame(const uint8_t *frame, uint16_t len) {
 void net_poll(void) {
     if (!net.present) return;
     rtl8139_poll();
+    net_tcp_timer();
 }
 
 int net_is_up(void) { return net.present; }

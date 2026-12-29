@@ -4,8 +4,9 @@
 #
 # Usage: toolchain/build-toolchain.sh [--force] [--jobs N]
 # Environment overrides:
-#   BINUTILS_VERSION (default 2.43), GCC_VERSION (default 14.2.0)
+#   BINUTILS_VERSION (default 2.45), GCC_VERSION (default 15.1.0)
 #   PREFIX (default: <repo>/toolchain/i686-elf), JOBS
+#   SRC_DIR (default: <repo>/toolchain/src), BUILD_DIR (default: <repo>/toolchain/build)
 #
 # After building, either pass CROSS=i686-elf- and add
 # toolchain/i686-elf/bin to PATH, or simply use CROSS=i686-annette- with
@@ -17,12 +18,12 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET=i686-elf
-BINUTILS_VERSION="${BINUTILS_VERSION:-2.43}"
-GCC_VERSION="${GCC_VERSION:-14.2.0}"
+BINUTILS_VERSION="${BINUTILS_VERSION:-2.45}"
+GCC_VERSION="${GCC_VERSION:-15.1.0}"
 PREFIX="${PREFIX:-$ROOT/toolchain/$TARGET}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
-SRC_DIR="$ROOT/toolchain/src"
-BUILD_DIR="$ROOT/toolchain/build"
+SRC_DIR="${SRC_DIR:-$ROOT/toolchain/src}"
+BUILD_DIR="${BUILD_DIR:-$ROOT/toolchain/build}"
 FORCE=0
 
 usage() { sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
@@ -54,6 +55,12 @@ download() {
     local url="$1" fallback="$2" out="$3"
     if [[ -f "$out" ]]; then
         echo "build-toolchain: using cached $out"
+        return 0
+    fi
+    local local_cache="$ROOT/crosscompiler/$(basename "$out")"
+    if [[ -f "$local_cache" ]]; then
+        echo "build-toolchain: using local archive $local_cache"
+        cp "$local_cache" "$out"
         return 0
     fi
     echo "build-toolchain: downloading $url"
@@ -98,6 +105,10 @@ rm -rf "$BUILD_DIR/gcc"
 mkdir -p "$BUILD_DIR/gcc"
 (
     cd "$BUILD_DIR/gcc"
+    # Pin the host C++ dialect to C++14. Newer host compilers default to
+    # C++20 where u8"" literals become char8_t and break GCC 15's libcody,
+    # while libcody's configure rejects an explicit -std=c++11 in CXXFLAGS.
+    CXX="g++ -std=gnu++14" \
     "$SRC_DIR/gcc-$GCC_VERSION/configure" \
         --target="$TARGET" --prefix="$PREFIX" \
         --disable-nls --enable-languages=c --without-headers --with-newlib \

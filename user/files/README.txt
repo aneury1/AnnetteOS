@@ -10,8 +10,9 @@ includes:
   - A desktop GUI with draggable windows, terminal, system info, network
     and video settings apps, and a simple text editor
   - A polling RTL8139 network stack: ARP, IPv4, ICMP ping, UDP, DHCP, DNS
+    and a blocking TCP client
   - A userland SDK: flat i386 binaries loaded at 0x00800000 and run in ring 0
-    through int 0x80 system calls
+    through int 0x80 system calls (hello, calc, sysinfo, keytest, curl, browser)
 
 Shell highlights
 ----------------
@@ -27,6 +28,11 @@ Shell highlights
   net                    show network configuration
   net ping 10.0.2.2      ping the QEMU gateway
   net dns example.com    resolve a hostname through DNS
+  run curl http://example.com/
+                         fetch a plain HTTP URL (curl <url> also works)
+  run browser http://example.com/
+                         tiny interactive text browser (links: type number,
+                         b/f/r/u/l/h/q; browser <url> also works)
   edit notes.txt         open the GUI editor (Ctrl+S saves to ramfs)
   open net               open the Network app in the GUI
 

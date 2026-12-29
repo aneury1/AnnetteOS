@@ -28,3 +28,4 @@ int net_arp_resolve(uint32_t ip, uint8_t mac_out[6]);
 int net_ping(uint32_t ip, int count, void (*cb)(int seq, int ok, uint32_t ms, void *ctx), void *ctx);
 int net_dns_resolve(const char *name, uint32_t *ip_out);
 int net_udp_send(uint32_t ip, uint16_t sport, uint16_t dport, const void *data, uint16_t len);
+int net_ip_send(uint32_t dst_ip, uint8_t proto, const void *payload, uint16_t len);

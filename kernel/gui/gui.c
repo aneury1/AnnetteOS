@@ -13,6 +13,7 @@
 #include "net.h"
 #include "shell.h"
 #include "io.h"
+#include "browser.h"
 
 #define TITLE_H    24
 #define TASKBAR_H  34
@@ -21,7 +22,7 @@
 #define TERM_ROWS  64
 #define EDIT_BUF_SIZE 8192
 
-enum { APP_TERMINAL = 0, APP_ABOUT, APP_NET, APP_VIDEO, APP_EDITOR };
+enum { APP_TERMINAL = 0, APP_ABOUT, APP_NET, APP_VIDEO, APP_EDITOR, APP_BROWSER };
 
 typedef struct window window_t;
 struct window {
@@ -80,6 +81,7 @@ static void open_about(void);
 static void open_net(void);
 static void open_video(void);
 static void open_editor(const char *name);
+static void open_browser(const char *url);
 
 static void gui_key_irq(int key) {
     int next = (key_head + 1) % KEY_RING;
@@ -655,6 +657,37 @@ static void open_editor(const char *name) {
     dirty = 1;
 }
 
+/* ---------------- Browser app ---------------- */
+static void browser_window_draw(window_t *win) {
+    browser_draw(CX(win), CY(win), CW(win), CH(win));
+}
+
+static void browser_window_key(window_t *win, int key) {
+    (void)win;
+    browser_key(key);
+}
+
+static void browser_window_click(window_t *win, int mx, int my) {
+    (void)win;
+    browser_click(mx, my);
+}
+
+static void open_browser(const char *url) {
+    int ex = find_app(APP_BROWSER);
+    if (ex >= 0) {
+        focus_window(ex);
+        if (url && url[0]) browser_open(url);
+        return;
+    }
+    window_t *win = alloc_window(APP_BROWSER, "Browser", 860, 580);
+    if (!win) return;
+    win->draw = browser_window_draw;
+    win->on_key = browser_window_key;
+    win->on_click = browser_window_click;
+    browser_open(url);
+    dirty = 1;
+}
+
 /* ---------------- app dispatcher & shell hooks ---------------- */
 static void open_app(int app) {
     switch (app) {
@@ -668,6 +701,7 @@ static void open_app(int app) {
         else open_editor("untitled.txt");
         break;
     }
+    case APP_BROWSER: open_browser(""); break;
     default: break;
     }
 }
@@ -679,6 +713,12 @@ void gui_shell_open_app(const char *app) {
     else if (!strcmp(app, "net") || !strcmp(app, "network")) open_app(APP_NET);
     else if (!strcmp(app, "video") || !strcmp(app, "display")) open_app(APP_VIDEO);
     else if (!strcmp(app, "editor") || !strcmp(app, "edit")) open_editor("untitled.txt");
+    else if (!strcmp(app, "browser") || !strcmp(app, "web")) open_browser("");
+}
+
+void gui_shell_open_browser(const char *url) {
+    if (!g_gui_active) return;
+    open_browser(url ? url : "");
 }
 
 void gui_shell_open_editor(const char *name) {
@@ -687,6 +727,8 @@ void gui_shell_open_editor(const char *name) {
 }
 
 int gui_is_active(void) { return g_gui_active; }
+
+void gui_mark_dirty(void) { dirty = 1; }
 
 /* ---------------- desktop ---------------- */
 typedef struct {
@@ -702,6 +744,7 @@ static const icon_def_t desktop_icons[] = {
     { APP_NET,      "Network",  0xD97706, '@' },
     { APP_VIDEO,    "Video",    0x7C3AED, 'V' },
     { APP_EDITOR,   "Editor",   0xDB2777, 'E' },
+    { APP_BROWSER,  "Browser",  0x0EA5E9, 'W' },
 };
 #define N_ICONS ((int)ARRAY_LEN(desktop_icons))
 

@@ -5,6 +5,7 @@
 #include "drivers.h"
 #include "video.h"
 #include "net.h"
+#include "tcp.h"
 #include "gui.h"
 #include "io.h"
 
@@ -17,6 +18,11 @@
 #define SYS_GETINFO  7
 #define SYS_SLEEP    8
 #define SYS_TICKS    9
+#define SYS_NET_DNS     10
+#define SYS_NET_CONNECT 11
+#define SYS_NET_SEND    12
+#define SYS_NET_RECV    13
+#define SYS_NET_CLOSE   14
 
 /* Keep in sync with user/include/annette.h */
 typedef struct {
@@ -171,10 +177,44 @@ void syscall_dispatch(uint32_t *regs) {
     case SYS_SLEEP: {
         uint32_t target = timer_ms() + a;
         while ((int32_t)(timer_ms() - target) < 0) {
+            net_poll();
             if (gui_is_active()) program_gui_tick();
             hlt();
         }
         ret = 0;
+        break;
+    }
+    case SYS_NET_DNS: {
+        const char *name = (const char *)(uintptr_t)a;
+        uint32_t *ip_out = (uint32_t *)(uintptr_t)b;
+        if (!name || !ip_out) { ret = TCP_E_INVAL; break; }
+        uint32_t ip = 0;
+        int rc = net_dns_resolve(name, &ip);
+        if (rc == 0) *ip_out = ip;
+        ret = rc;
+        break;
+    }
+    case SYS_NET_CONNECT: {
+        uint32_t ip = a;
+        uint16_t port = (uint16_t)b;
+        if (!ip || port == 0) { ret = TCP_E_INVAL; break; }
+        ret = net_tcp_connect(ip, port, c);
+        break;
+    }
+    case SYS_NET_SEND: {
+        int handle = (int)a;
+        const void *buf = (const void *)(uintptr_t)b;
+        ret = net_tcp_send(handle, buf, c);
+        break;
+    }
+    case SYS_NET_RECV: {
+        int handle = (int)a;
+        void *buf = (void *)(uintptr_t)b;
+        ret = net_tcp_recv(handle, buf, c);
+        break;
+    }
+    case SYS_NET_CLOSE: {
+        ret = net_tcp_close((int)a);
         break;
     }
     default:

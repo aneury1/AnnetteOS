@@ -19,6 +19,24 @@ int strncmp(const char *a, const char *b, size_t n) {
     return 0;
 }
 
+char *strchr(const char *s, int c) {
+    while (*s) {
+        if (*s == (char)c) return (char *)s;
+        s++;
+    }
+    return (c == 0) ? (char *)s : 0;
+}
+
+char *strstr(const char *haystack, const char *needle) {
+    if (!*needle) return (char *)haystack;
+    size_t nlen = strlen(needle);
+    for (; *haystack; haystack++) {
+        if (*haystack == *needle && strncmp(haystack, needle, nlen) == 0)
+            return (char *)haystack;
+    }
+    return 0;
+}
+
 char *strcpy(char *dst, const char *src) {
     char *d = dst;
     while ((*d++ = *src++)) {}

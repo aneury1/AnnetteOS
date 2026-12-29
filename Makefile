@@ -74,7 +74,7 @@ $(BUILD)/user/%.o: user/programs/%.c user/include/annette.h
 	$(CC) $(UCFLAGS) -c $< -o $@
 
 $(BUILD)/user/%.elf: $(BUILD)/user/%.o $(BUILD)/user/crt0.o $(BUILD)/user/libc.o user/user.ld
-	$(LD) -m elf_i386 -T user/user.ld -nostdlib \
+	$(LD) -m elf_i386 -T user/user.ld -nostdlib -z noexecstack \
 	    $(BUILD)/user/crt0.o $< $(BUILD)/user/libc.o $(LIBGCC) -o $@
 
 $(BUILD)/user/%.bin: $(BUILD)/user/%.elf
@@ -93,7 +93,7 @@ $(BUILD)/initrd.img: FORCE $(USER_BINS) $(DATA_FILES) tools/mkinitrd.py
 # ---------------- kernel image ----------------
 $(KERNEL): $(KERNEL_OBJS) linker.ld
 	@mkdir -p $(dir $@)
-	$(LD) -m elf_i386 -T linker.ld -nostdlib $(KERNEL_OBJS) $(LIBGCC) -o $@
+	$(LD) -m elf_i386 -T linker.ld -nostdlib -z noexecstack $(KERNEL_OBJS) $(LIBGCC) -o $@
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
 # ---------------- convenience targets ----------------
@@ -115,3 +115,4 @@ clean:
 help:
 	@echo "Targets: all kernel user initrd run run-text iso clean"
 	@echo "Variables: CROSS=i686-elf- QEMU=qemu-system-i386 PYTHON=python3"
+	@echo "Standalone binary: tools/annette-cc [-o out.bin] source.c"

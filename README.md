@@ -30,13 +30,15 @@ format and system calls.
   apps, and an editor that saves files to an in-memory filesystem (ramfs).
 - **Shell**: works both in the GUI terminal and in the text console (VGA text
   or framebuffer console).
-- **Networking**: polling RTL8139 driver with ARP, IPv4, ICMP ping, UDP, DHCP
-  and DNS A-record resolution. QEMU user networking (`-nic user,model=rtl8139`)
-  works out of the box (DHCP gives 10.0.2.15, gateway 10.0.2.2, DNS 10.0.2.3).
+- **Networking**: polling RTL8139 driver with ARP, IPv4, ICMP ping, UDP, DHCP,
+  DNS A-record resolution and a blocking client-side TCP implementation. QEMU
+  user networking (`-nic user,model=rtl8139`) works out of the box (DHCP gives
+  10.0.2.15, gateway 10.0.2.2, DNS 10.0.2.3).
 - **Userland SDK**: freestanding i386 programs linked at `0x00800000`, packed
   into an embedded initrd, executed in ring 0 through `int 0x80` system calls.
-  Includes `crt0`, a small libc (`printf`, `readline`, string/memory helpers),
-  and example programs (`hello`, `calc`, `sysinfo`, `keytest`).
+  Includes `crt0`, a small libc (`printf`, `readline`, string/memory helpers,
+  network wrappers), and example programs (`hello`, `calc`, `sysinfo`,
+  `keytest`, a `curl`-style HTTP client, and a tiny text-mode web browser).
 - **Scripts**: build wrapper, hybrid BIOS/UEFI ISO builder, QEMU launcher, USB
   installer, VM disk image builder, program scaffolder, cross-toolchain
   builder, and a CachyOS/Arch package setup script.
@@ -81,7 +83,8 @@ kernel/
   gui/gui.c                Desktop, windows, apps, editor, event loop
   lib/                     string.c, fmt.c, font8x8.c
   mm/heap.c                Simple free-list heap (up to 0x007F0000)
-  net/                     rtl8139.c (NIC driver), net.c (ARP/IP/ICMP/UDP/DHCP/DNS)
+  net/                     rtl8139.c (NIC driver), net.c (ARP/IP/ICMP/UDP/DHCP/DNS),
+                           tcp.c (blocking client-side TCP)
   shell/shell.c            Shell parser and commands
 
 user/
@@ -89,13 +92,14 @@ user/
   lib/crt0.s               Entry point: clears BSS, calls main(args), exits
   lib/libc.c               Freestanding libc subset
   user.ld                  User program linker script (base 0x00800000)
-  programs/                hello.c, calc.c, sysinfo.c, keytest.c
+  programs/                hello.c, calc.c, sysinfo.c, keytest.c, curl.c, browser.c
   files/                   Data files packed into the initrd (README.txt)
 
 iso/boot/grub/grub.cfg     GRUB menu (graphics, text, safe modes)
 scripts/                   build.sh, make_iso.sh, run_vm.sh, install_usb.sh,
                            make_vm_disk.sh, new_program.sh
-tools/                     mkinitrd.py, i686-annette-* compiler wrappers
+tools/                     mkinitrd.py, annette-cc standalone compiler driver,
+                           i686-annette-* compiler wrappers
 toolchain/build-toolchain.sh   Optional i686-elf binutils + GCC build
 ```
 
@@ -113,7 +117,7 @@ make clean
 Outputs:
 
 - `build/annette.elf` - kernel with the initrd embedded
-- `build/initrd.img` - initrd archive (5 files, ~16 KB by default)
+- `build/initrd.img` - initrd archive (7 files, ~53 KB by default)
 - `build/user/*.bin` - flat userland binaries
 - `build/annetteos.iso` - bootable ISO (when the ISO target is used)
 
@@ -170,6 +174,8 @@ Shell commands (`help` lists them):
 | `echo <text>` | Print text |
 | `ls`, `cat <file>`, `rm <file>` | List, show, remove initrd/ramfs files |
 | `run <prog> [args]` | Run a userland program (`run calc 12 + 30 * 2`) |
+| `curl [options] <url>` | HTTP client example (`run curl` and `curl` are equivalent) |
+| `browser [opts] [url]` | Tiny text web browser (`browser <url>` and `web` also work) |
 | `edit [file]` | Open the GUI editor (Ctrl+S saves to ramfs) |
 | `open <app>` | Open GUI app: `terminal`, `about`, `net`, `video`, `editor` |
 | `gui`, `startx`, `desktop` | Start the desktop (switches to graphics if possible) |
@@ -281,10 +287,52 @@ int main(const char *args) {
 
 `main` receives the argument string typed after the program name (e.g.
 `run calc 12 + 30` passes `"12 + 30"`). The SDK (`user/include/annette.h`)
-provides inline syscall wrappers and `strlen`, `strcmp`, `strncmp`, `strcpy`,
-`strncpy`, `memcpy`, `memset`, `atoi`, `putchar`, `puts`, `printf`
-(`%s %c %d %u %x %X %p %%`, width/zero-padding), `getchar`, `readline` and
-`format_ip`.
+provides inline syscall wrappers and `strlen`, `strcmp`, `strncmp`, `strchr`,
+`strstr`, `strcpy`, `strncpy`, `memcpy`, `memset`, `atoi`, `putchar`, `puts`,
+`printf` (`%s %c %d %u %x %X %p %%`, width/zero-padding), `getchar`,
+`readline` and `format_ip`.
+
+### Example: `curl` HTTP client
+
+`user/programs/curl.c` is a small curl-like client built entirely on the
+userland TCP/DNS syscalls. Inside AnnetteOS (networking enabled, e.g. QEMU's
+default user network):
+
+```text
+annette> run curl http://example.com/
+annette> curl -i http://10.0.2.2:8080/index.html
+annette> curl -I http://example.com/
+annette> curl -v -m 5 http://example.com/
+```
+
+Options: `-i` include response headers, `-I` send a HEAD request, `-s` quiet,
+`-v` verbose connection diagnostics, `-m SECONDS` connect timeout, `--help`.
+It supports plain `http://` only (no TLS/HTTPS) and writes the response body
+to the console; `curl <args>` in the shell is shorthand for `run curl <args>`.
+
+### Example: `browser` text browser
+
+`user/programs/browser.c` is a lightweight terminal text browser built on the
+same TCP/DNS syscalls and works in both the text console and the GUI terminal.
+It fetches a page, strips HTML tags/scripts/styles, decodes common entities,
+numbers links, and lets you follow them interactively:
+
+```text
+annette> run browser http://example.com/
+annette> browser -d http://10.0.2.2:8080/index.html   # dump once and exit
+annette> run browser --help
+```
+
+Options: `-d`/`--dump` render once and exit, `-m SECONDS` connection timeout
+(1..120, default 5), `-h`/`--help`. Interactive commands: a link `<number>`,
+`u <url>` (also `open`/`go`), `b`/`back`, `f`/`forward`, `r`/`reload`,
+`l`/`links`, `h`/`help`, and `q`/`quit`. It supports relative URL resolution,
+HTTP redirects, chunked responses, basic text formatting (`<p>`, headings,
+lists, `<pre>`, `<br>`, `<hr>`, image `alt` text, tables with `|`) and a
+bounded 32 KiB page / 48 link limit. Only plain `http://` is supported; HTTPS,
+CSS, JavaScript, forms, images, IPv6 and non-HTTP schemes are not rendered
+(links with unsupported schemes are reported when followed). In the shell,
+`browser <args>` is shorthand for `run browser <args>` (and `web` is an alias).
 
 ### System calls
 
@@ -302,6 +350,18 @@ provides inline syscall wrappers and `strlen`, `strcmp`, `strncmp`, `strcpy`,
 | 7 | `SYS_GETINFO` | `ebx` = `annette_sysinfo_t *` | 0 on success |
 | 8 | `SYS_SLEEP` | `ebx` = milliseconds | 0 |
 | 9 | `SYS_TICKS` | - | 100 Hz PIT ticks |
+| 10 | `SYS_NET_DNS` | `ebx` = hostname, `ecx` = `uint32_t *ip` | 0 on success, negative error |
+| 11 | `SYS_NET_CONNECT` | `ebx` = IP, `ecx` = port, `edx` = timeout ms | connection handle (>= 0) or negative error |
+| 12 | `SYS_NET_SEND` | `ebx` = handle, `ecx` = buffer, `edx` = length | bytes sent or negative error |
+| 13 | `SYS_NET_RECV` | `ebx` = handle, `ecx` = buffer, `edx` = max | bytes read (0 = EOF) or negative error |
+| 14 | `SYS_NET_CLOSE` | `ebx` = handle | 0 on success |
+
+The network syscalls are blocking and poll the NIC while waiting, so they
+also work from the GUI terminal (GUI events keep being pumped). IP addresses
+use the same host-order integer format as `SYS_GETINFO` / `format_ip`.
+Negative network errors are `-1` no NIC/IP, `-2` timeout, `-3` refused,
+`-4` no free connection slot, `-5` closed, `-6` reset, `-7` invalid argument,
+`-8` packet I/O failure (`NET_ERR_*` in `annette.h`).
 
 `SYS_GETCHAR` returns printable characters, control codes (`\b`, `\n`, `\t`,
 Ctrl+A..Z as 1..26) and special keys as `0x101 + n`: `KEY_UP` 0x101,
@@ -316,16 +376,25 @@ in ring 0 with the kernel's flat segments, a single program runs at a time
 synchronously, and binaries must fit below `0x007F0000` (the heap ceiling)
 and are loaded at `0x00800000` with no relocation or dynamic linking.
 
-## Cross-compilation
+## Cross-compilation and building binaries
 
-By default the build uses the host `gcc -m32` toolchain. For a fully
-freestanding toolchain:
+The SDK/build system itself is the AnnetteOS binary toolchain: it compiles
+freestanding i386 code, links against `crt0`/`libc` with `user/user.ld` at
+`0x00800000`, and converts the ELF to a flat `.bin` packed into the initrd.
+By default it uses the host `gcc -m32` toolchain. For a fully freestanding
+cross toolchain:
 
 ```bash
-./toolchain/build-toolchain.sh           # binutils 2.43 + gcc 14.2.0 -> toolchain/i686-elf
+./toolchain/build-toolchain.sh           # binutils 2.45 + gcc 15.1.0 -> toolchain/i686-elf
 export PATH="$PWD/toolchain/i686-elf/bin:$PATH"
 make CROSS=i686-elf- clean all
 ```
+
+If the source tarballs are already present in `crosscompiler/`, the script
+reuses them instead of downloading; environment overrides include
+`BINUTILS_VERSION`, `GCC_VERSION`, `PREFIX`, `SRC_DIR`, `BUILD_DIR`, `JOBS`
+and `--force`. Host requirements are installed by `setup_cachy.sh`
+(`base-devel flex bison texinfo gmp mpfr libmpc curl xz`).
 
 Alternatively the wrappers in `tools/` let you use `CROSS=i686-annette-`:
 they use `toolchain/i686-elf/bin/i686-elf-*` if present, then `i686-elf-*`
@@ -337,10 +406,20 @@ export PATH="$PWD/tools:$PATH"
 make CROSS=i686-annette- clean all
 ```
 
-`toolchain/build-toolchain.sh` honours `BINUTILS_VERSION`, `GCC_VERSION`,
-`PREFIX`, `JOBS` and `--force`. Host requirements are listed at the top of
-the script / installed by `setup_cachy.sh` (`base-devel flex bison texinfo
-gmp mpfr libmpc curl xz`).
+To compile and link a standalone program binary directly (without adding it
+to `user/programs/`), use `tools/annette-cc`:
+
+```bash
+tools/annette-cc -o /tmp/hello.bin user/programs/hello.c
+CROSS=i686-annette- tools/annette-cc -o /tmp/curl.bin user/programs/curl.c
+CROSS=i686-elf- tools/annette-cc -o /tmp/curl.bin user/programs/curl.c
+```
+
+`CROSS` is optional (default `i686-annette-`); `CROSS=` forces host tools.
+To make a program appear inside the OS, put its `.c` file in
+`user/programs/` (or run `scripts/new_program.sh <name>`) and run `make`;
+the Makefile builds `build/user/<name>.bin` and repacks the initrd
+automatically.
 
 ## Architecture and internals
 
@@ -396,8 +475,11 @@ sorted; offsets point from the start of the image.
 - 32-bit protected mode, ring 0 only, no paging/virtual memory/TSS per process.
 - Cooperative single-tasking: userland programs run to completion; no
   preemptive scheduler or multitasking.
-- Network driver supports only RTL8139; stack is IPv4-only (no TCP), polling
-  based (no NIC interrupts).
+- Network driver supports only RTL8139; the stack is IPv4-only with UDP and
+  client-side TCP (no listening sockets, no TLS/HTTPS, no IPv6), and is
+  polling based (no NIC interrupts). TCP currently keeps up to 4 connections,
+  uses a simple stop-and-wait sender with retransmission, and has no
+  out-of-order reassembly beyond duplicate trimming.
 - GUI redraws the whole screen on changes (software rendering, 8x8 font) and
   uses a fixed set of windows/apps.
 - Initrd is read-only at boot; the editor saves to a separate ramfs.
@@ -413,7 +495,10 @@ sorted; offsets point from the start of the image.
 - **No network in a VM**: make sure the NIC is `rtl8139` (the run script and
   Makefile pass `-nic user,model=rtl8139`). In QEMU user networking DHCP
   should bind 10.0.2.15 automatically; `net` and `net ping 10.0.2.2` verify it.
-  Without QEMU's built-in DNS at 10.0.2.3, `net dns` will time out.
+  Without QEMU's built-in DNS at 10.0.2.3, `net dns` and hostnames in `curl`
+  will fail (use a literal IP URL like `curl http://10.0.2.2:8080/`).
+- **`curl`/`browser` says unsupported URL scheme**: only plain `http://` is
+  implemented; HTTPS/TLS is not part of the network stack yet.
 - **GUI looks wrong on real hardware**: choose "safe mode: VGA text only" in
   the GRUB menu (adds `text nogui`); if text looks fine but the desktop does
   not, the framebuffer address/format reported by firmware may be unusual.

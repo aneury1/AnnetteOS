@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# annette-cc: compile and link C source file(s) into a flat AnnetteOS user
+# program binary (loaded at 0x00800000, linked with crt0, libc and user.ld).
+#
+# Usage: tools/annette-cc [-o output.bin] source.c [source2.c ...]
+#
+# Toolchain selection:
+#   CROSS unset          -> tools/i686-annette-* wrappers (local i686-elf,
+#                           i686-elf in PATH, or host gcc -m32 fallback)
+#   CROSS=i686-elf-      -> use i686-elf-* from PATH
+#   CROSS=               -> use host gcc/as/ld/objcopy directly
+#
+# The Makefile still builds user/programs/*.c automatically for the initrd;
+# this driver is handy for standalone binaries and for checking the toolchain.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CROSS="${CROSS-i686-annette-}"
+OUT=""
+SRCS=()
+
+usage() { sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+die() { printf 'annette-cc: %s\n' "$*" >&2; exit 1; }
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -o)
+            [[ $# -ge 2 ]] || { echo "annette-cc: -o needs a file name" >&2; exit 2; }
+            OUT="$2"; shift ;;
+        -h|--help) usage; exit 0 ;;
+        -*) echo "annette-cc: unknown option '$1' (try --help)" >&2; exit 2 ;;
+        *) SRCS+=("$1") ;;
+    esac
+    shift
+done
+
+[[ ${#SRCS[@]} -gt 0 ]] || { usage; exit 2; }
+for s in "${SRCS[@]}"; do
+    [[ -f "$s" ]] || die "source file not found: $s"
+done
+
+if [[ "$CROSS" == "i686-annette-" ]]; then
+    export PATH="$ROOT/tools:$PATH"
+fi
+
+CC="${CROSS}gcc"
+AS="${CROSS}as"
+LD="${CROSS}ld"
+OBJCOPY="${CROSS}objcopy"
+for t in "$CC" "$AS" "$LD" "$OBJCOPY"; do
+    command -v "$t" >/dev/null 2>&1 || die "tool '$t' not found (set CROSS or install the toolchain)"
+done
+
+if [[ -z "$OUT" ]]; then
+    base="${SRCS[0]##*/}"
+    base="${base%.*}"
+    OUT="${base}.bin"
+fi
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/annette-cc.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+COMMON=(-m32 -ffreestanding -O2 -Wall -Wextra
+        -fno-stack-protector -fno-pie -fno-pic -fno-builtin
+        -mno-sse -mno-mmx -msoft-float -fno-asynchronous-unwind-tables
+        -fno-omit-frame-pointer)
+UCFLAGS=("${COMMON[@]}" -I"$ROOT/user/include")
+
+LIBGCC="$("$CC" "${COMMON[@]}" -print-libgcc-file-name)"
+
+"$AS" --32 "$ROOT/user/lib/crt0.s" -o "$TMP/crt0.o"
+"$CC" "${UCFLAGS[@]}" -c "$ROOT/user/lib/libc.c" -o "$TMP/libc.o"
+
+OBJS=()
+idx=0
+for s in "${SRCS[@]}"; do
+    obj="$TMP/$idx.o"
+    "$CC" "${UCFLAGS[@]}" -c "$s" -o "$obj"
+    OBJS+=("$obj")
+    idx=$((idx + 1))
+done
+
+"$LD" -m elf_i386 -T "$ROOT/user/user.ld" -nostdlib -z noexecstack \
+    "$TMP/crt0.o" "${OBJS[@]}" "$TMP/libc.o" "$LIBGCC" -o "$TMP/program.elf"
+
+mkdir -p "$(dirname "$OUT")"
+"$OBJCOPY" -O binary "$TMP/program.elf" "$OUT"

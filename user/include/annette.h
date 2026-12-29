@@ -13,6 +13,21 @@
 #define SYS_GETINFO  7
 #define SYS_SLEEP    8
 #define SYS_TICKS    9
+#define SYS_NET_DNS     10
+#define SYS_NET_CONNECT 11
+#define SYS_NET_SEND    12
+#define SYS_NET_RECV    13
+#define SYS_NET_CLOSE   14
+
+/* Negative error codes returned by the network syscalls. */
+#define NET_ERR_NONIC   -1
+#define NET_ERR_TIMEOUT -2
+#define NET_ERR_REFUSED -3
+#define NET_ERR_NOSLOT  -4
+#define NET_ERR_CLOSED  -5
+#define NET_ERR_RESET   -6
+#define NET_ERR_INVAL   -7
+#define NET_ERR_IO      -8
 
 /* Keep in sync with kernel/syscall.c */
 typedef struct {
@@ -110,10 +125,57 @@ static inline void sys_sleep_ms(uint32_t ms) {
                      : "memory");
 }
 
+static inline int sys_net_dns(const char *name, uint32_t *ip_out) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_NET_DNS), "b"(name), "c"(ip_out), "d"(0)
+                     : "memory");
+    return ret;
+}
+
+static inline int sys_net_connect(uint32_t ip, uint16_t port, uint32_t timeout_ms) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_NET_CONNECT), "b"(ip), "c"((uint32_t)port), "d"(timeout_ms)
+                     : "memory");
+    return ret;
+}
+
+static inline int sys_net_send(int handle, const void *buf, uint32_t len) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_NET_SEND), "b"(handle), "c"(buf), "d"(len)
+                     : "memory");
+    return ret;
+}
+
+static inline int sys_net_recv(int handle, void *buf, uint32_t max) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_NET_RECV), "b"(handle), "c"(buf), "d"(max)
+                     : "memory");
+    return ret;
+}
+
+static inline int sys_net_close(int handle) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_NET_CLOSE), "b"(handle), "c"(0), "d"(0)
+                     : "memory");
+    return ret;
+}
+
 /* libc helpers (user/lib/libc.c) */
 size_t strlen(const char *s);
 int strcmp(const char *a, const char *b);
 int strncmp(const char *a, const char *b, size_t n);
+char *strchr(const char *s, int c);
+char *strstr(const char *haystack, const char *needle);
 char *strcpy(char *dst, const char *src);
 char *strncpy(char *dst, const char *src, size_t n);
 void *memcpy(void *dst, const void *src, size_t n);
