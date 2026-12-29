@@ -1,0 +1,63 @@
+
+==============================================
+  AnnetteOS 1.0 - mini i386 operating system
+==============================================
+boot: qemu, memory lower=639 KiB upper=129920 KiB
+video: Bochs VBE 1024x768x32 (1024x768, 32 bpp, graphics)
+cmdline: build/annette.elf 
+heap: initialized up to 0x007f0000
+input: PS/2 keyboard + PS/2 mouse
+initrd: 5 file(s) embedded
+net: RTL8139 mac 52:54:00:12:34:56
+net: DHCP bound, ip 10.0.2.15
+AnnetteOS 1.0 Terminal
+Type 'help' for commands. 'ls' lists programs, 'run hello' runs one.
+Try 'net', 'video list', 'sysinfo', 'edit notes.txt', F1..F4 shortcuts.
+
+annette> video list
+current video mode: Bochs VBE 1024x768x32 (1024x768, 32 bpp)
+available modes (Bochs VBE / QEMU stdvga):
+  800x600x32
+  1024x768x32  (current)
+  1280x720x32
+  1280x800x32
+usage: video set <WxH>   e.g. 'video set 1024x768'
+annette> syste  info
+    _   _   _  _  _ _____ _____ _____   ___  ___ 
+   / \ | \ | || \| |_   _|_   _| ____| / _ \/ __|
+  / _ \|  \| || .` | | |   | | |  _|  | | | \__ \
+ /_/ \_\_|\__||_|\_| |_|   |_| |_____|  \___/|___/
+AnnetteOS 1.0 - a small i386 operating system
+Bootloader : qemu
+Video      : Bochs VBE 1024x768x32 (1024x768, 32 bpp)
+Memory     : 639 KiB low, 129920 KiB upper
+Heap       : 0 KiB used / 6796 KiB total
+Network    : up (DHCP)
+Initrd     : 5 files (0 ramfs files)
+Uptime     : 15.320 s
+Boot magic : 0x2badb002
+Ticks      : 1533 (100 Hz PIT)
+Mouse      : PS/2 present
+Cmdline    : build/annette.elf 
+annette> net
+driver   : RTL8139
+mac      : 52:54:00:12:34:56
+ip       : 10.0.2.15/255.255.255.0 (DHCP)
+gateway  : 10.0.2.2
+dns      : 10.0.2.3
+packets  : tx 2 (612 bytes), rx 2 (1180 bytes)
+arp      : 0 requests, 0 replies, 0 icmp replies
+annette> net   edit notext.txt
+edit: opening notext.txt in editor (Ctrl+S saves to ramfs)
+annette> annette> edit notext.txt
+edit: opening notext.txt in editor (Ctrl+S saves to ramfs)
+annette> video: mode set to Bochs VBE 1280x800x32
+AnnetteOS 1.0 Terminal
+Type 'help' for commands. 'ls' lists programs, 'run hello' runs one.
+Try 'net', 'video list', 'sysinfo', 'edit notes.txt', F1..F4 shortcuts.
+
+annette> AnnetteOS 1.0 Terminal
+Type 'help' for commands. 'ls' lists programs, 'run hello' runs one.
+Try 'net', 'video list', 'sysinfo', 'edit notes.txt', F1..F4 shortcuts.
+
+annette> 

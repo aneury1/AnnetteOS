@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# i686-annette-gcc: C compiler wrapper for CROSS=i686-annette-.
+# Prefers the bare-metal i686-elf toolchain built by toolchain/build-toolchain.sh,
+# then an i686-elf-gcc found in PATH, and falls back to host gcc -m32.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PREFIX="${ANNETTE_CROSS_PREFIX:-$ROOT/toolchain/i686-elf/bin/i686-elf-}"
+if [[ -x "${PREFIX}gcc" ]]; then
+    exec "${PREFIX}gcc" "$@"
+fi
+if command -v i686-elf-gcc >/dev/null 2>&1; then
+    exec i686-elf-gcc "$@"
+fi
+exec gcc -m32 "$@"

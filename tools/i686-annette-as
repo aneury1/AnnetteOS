@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# i686-annette-as: assembler wrapper for CROSS=i686-annette-.
+# Prefers the bare-metal i686-elf toolchain, falls back to host as (Makefile passes --32).
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PREFIX="${ANNETTE_CROSS_PREFIX:-$ROOT/toolchain/i686-elf/bin/i686-elf-}"
+if [[ -x "${PREFIX}as" ]]; then
+    exec "${PREFIX}as" "$@"
+fi
+if command -v i686-elf-as >/dev/null 2>&1; then
+    exec i686-elf-as "$@"
+fi
+exec as "$@"
