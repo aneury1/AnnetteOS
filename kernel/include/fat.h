@@ -40,7 +40,7 @@ typedef struct {
     int mounted;
     int fat_type;            /* 12, 16 or 32 */
     char label[12];
-    int drive;               /* ATA drive index */
+    int drive;               /* block drive index */
     uint32_t part_lba;       /* volume start LBA */
     uint32_t total_sectors;
     uint32_t bytes_per_sector;

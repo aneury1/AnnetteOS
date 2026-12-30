@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Write the AnnetteOS hybrid ISO to a USB stick (or other raw block device).
-# The image boots on BIOS and UEFI machines and includes the GRUB menu.
+# Write AnnetteOS to a USB stick (or other raw block device).
+# By default this writes the hybrid BIOS/UEFI ISO.  With --fat it writes a
+# GPT disk image whose FAT32 ESP holds GRUB and the kernel, so the kernel can
+# also mount the stick as a writable FAT filesystem (AHCI SATA disks work too).
 #
 # Usage: scripts/install_usb.sh [options] /dev/sdX
+#   --fat           write the FAT32 boot/ESP disk image (make_vm_disk.sh)
+#   --image FILE    FAT32 disk image (implies --fat; default build/annetteos.img)
 #   --iso FILE      ISO to write (default: build/annetteos.iso; built if missing)
-#   --no-build      fail instead of building the ISO when it is missing
+#   --no-build      fail instead of building the image when it is missing
 #   -y, --yes       do not ask for confirmation (DANGEROUS)
 #   -h, --help      show this help
 #
@@ -15,18 +19,24 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 ISO="${ISO_OUT:-$ROOT/build/annetteos.iso}"
+DISK_IMAGE="${DISK_OUT:-$ROOT/build/annetteos.img}"
+MODE=iso
 NO_BUILD=0
 ASSUME_YES=0
 DEV=""
 
-usage() { sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 die() { printf 'install_usb: %s\n' "$*" >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --fat) MODE=fat ;;
+        --image)
+            [[ $# -ge 2 ]] || { echo "install_usb.sh: --image needs a file" >&2; exit 2; }
+            MODE=fat; DISK_IMAGE="$2"; shift ;;
         --iso)
             [[ $# -ge 2 ]] || { echo "install_usb.sh: --iso needs a file" >&2; exit 2; }
-            ISO="$2"; shift ;;
+            MODE=iso; ISO="$2"; shift ;;
         --no-build) NO_BUILD=1 ;;
         -y|--yes) ASSUME_YES=1 ;;
         -h|--help) usage; exit 0 ;;
@@ -60,20 +70,35 @@ if command -v lsblk >/dev/null 2>&1; then
     fi
 fi
 
-if [[ ! -f "$ISO" ]]; then
-    if [[ "$NO_BUILD" == "1" ]]; then
-        die "ISO '$ISO' not found (remove --no-build or run scripts/make_iso.sh)"
+if [[ "$MODE" == "fat" ]]; then
+    if [[ ! -f "$DISK_IMAGE" ]]; then
+        if [[ "$NO_BUILD" == "1" ]]; then
+            die "disk image '$DISK_IMAGE' not found (remove --no-build or run scripts/make_vm_disk.sh)"
+        fi
+        echo "install_usb: $DISK_IMAGE not found, building it..."
+        ./scripts/make_vm_disk.sh --output "$DISK_IMAGE"
     fi
-    echo "install_usb: $ISO not found, building it..."
-    ./scripts/make_iso.sh
+    [[ -f "$DISK_IMAGE" ]] || die "disk image '$DISK_IMAGE' not found"
+    WRITE_IMAGE="$DISK_IMAGE"
+    IMAGE_KIND="FAT32 boot/ESP disk image"
+else
+    if [[ ! -f "$ISO" ]]; then
+        if [[ "$NO_BUILD" == "1" ]]; then
+            die "ISO '$ISO' not found (remove --no-build or run scripts/make_iso.sh)"
+        fi
+        echo "install_usb: $ISO not found, building it..."
+        ./scripts/make_iso.sh
+    fi
+    [[ -f "$ISO" ]] || die "ISO '$ISO' not found"
+    WRITE_IMAGE="$ISO"
+    IMAGE_KIND="hybrid ISO"
 fi
-[[ -f "$ISO" ]] || die "ISO '$ISO' not found"
 
 echo "Target device:"
 if command -v lsblk >/dev/null 2>&1; then
     lsblk -d -o NAME,SIZE,MODEL,TRAN "$DEV" 2>/dev/null || lsblk -d "$DEV" || true
 fi
-echo "Image: $ISO ($(stat -c%s "$ISO" 2>/dev/null || wc -c < "$ISO") bytes)"
+echo "Image: $WRITE_IMAGE ($IMAGE_KIND, $(stat -c%s "$WRITE_IMAGE" 2>/dev/null || wc -c < "$WRITE_IMAGE") bytes)"
 echo
 echo "WARNING: ALL DATA on $DEV will be permanently erased!"
 if [[ "$ASSUME_YES" != "1" ]]; then
@@ -88,7 +113,11 @@ else
     SUDO=()
 fi
 
-"${SUDO[@]}" dd if="$ISO" of="$DEV" bs=4M status=progress conv=fsync
+"${SUDO[@]}" dd if="$WRITE_IMAGE" of="$DEV" bs=4M status=progress conv=fsync
 sync
 echo
 echo "Done. '$DEV' now boots AnnetteOS on BIOS and UEFI machines (select the USB device in the boot menu)."
+if [[ "$MODE" == "fat" ]]; then
+    echo "The FAT32 partition is mounted by AnnetteOS for persistent files (shell / File Manager / Editor)."
+    echo "On xHCI-only machines the stick is accessed through the kernel's xHCI USB mass-storage driver."
+fi

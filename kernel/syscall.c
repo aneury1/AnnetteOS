@@ -144,10 +144,8 @@ void syscall_dispatch(uint32_t *regs) {
         const char *name = (const char *)(uintptr_t)a;
         char *buf = (char *)(uintptr_t)b;
         uint32_t max = c;
-        const file_entry_t *f = fs_find(name);
-        if (!f) { ret = -1; break; }
-        uint32_t n = MIN(f->size, max);
-        memcpy(buf, f->data, n);
+        uint32_t n = 0;
+        if (fs_read(name, buf, max, &n) != 0) { ret = -1; break; }
         ret = (int)n;
         break;
     }

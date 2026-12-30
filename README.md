@@ -16,8 +16,12 @@ format and system calls.
 ## Features
 
 - **Boot**: Multiboot1 header (QEMU `-kernel`) and Multiboot2 header (GRUB2 ISO,
-  VM disk, real hardware). Installs its own flat GDT, IDT, PIC remap, PIT timer
-  at 100 Hz and a 32 KiB kernel stack.
+  FAT32 VM/USB disk, real hardware). Installs its own flat GDT, IDT, PIC remap,
+  PIT timer at 100 Hz and a 32 KiB kernel stack.
+- **Storage**: generic block layer with polled legacy ATA PIO (IDE), AHCI SATA
+  and xHCI USB mass-storage drivers. A self-contained FAT12/FAT16/FAT32
+  filesystem (read/write, VFAT long names, subdirectories, MBR/GPT discovery)
+  mounts the first FAT volume found and persists changes back to the disk.
 - **Video**:
   - GRUB framebuffer (1024x768x32 requested through the Multiboot2 header)
   - Bochs VBE / QEMU stdvga mode switching: 800x600, 1024x768, 1280x720,
@@ -27,8 +31,10 @@ format and system calls.
   Home/End/PgUp/PgDn/Delete, F1..F4, ESC, backspace) and a PS/2 mouse.
 - **GUI**: desktop with icons, taskbar, clock, draggable/focusable/closable
   windows, software cursor, Terminal, System Information, Network, Video,
-  Browser and Paint apps, plus an editor that saves files to an in-memory
-  filesystem (ramfs). Paint supports freehand brush, eraser, line, rectangle,
+  Browser, Paint and File Manager apps, plus an editor that saves files to
+  an in-memory filesystem (ramfs) or back to FAT. The File Manager browses the
+  mounted FAT disk, creates/renames/deletes files and folders, and opens files
+  in the editor. Paint supports freehand brush, eraser, line, rectangle,
   16 colors, four brush sizes, and saving/loading the canvas in ramfs.
 - **Shell**: works both in the GUI terminal and in the text console (VGA text
   or framebuffer console).
@@ -41,9 +47,16 @@ format and system calls.
   Includes `crt0`, a small libc (`printf`, `readline`, string/memory helpers,
   network wrappers), and example programs (`hello`, `calc`, `sysinfo`,
   `keytest`, a `curl`-style HTTP client, and a tiny text-mode web browser).
+- **In-OS C compiler**: bundled TinyCC 0.9.28rc runs as a userland program
+  (`tcc`, also available as `cc`). It compiles C source from the initrd, ramfs
+  or a FAT disk in memory and runs it immediately, with built-in standard C
+  headers, `annette.h`, libc/stdio/math/setjmp helpers, x87 floating point and
+  64-bit integer support. There is no separate build step or compiler install
+  needed; edit or write a `.c` file inside AnnetteOS and run `tcc file.c`.
 - **Scripts**: build wrapper, hybrid BIOS/UEFI ISO builder, QEMU launcher, USB
-  installer, VM disk image builder, program scaffolder, cross-toolchain
-  builder, and a CachyOS/Arch package setup script.
+  installer (`--fat` writes the bootable FAT32 storage image), bootable FAT32
+  VM/USB disk image builder, FAT image tools, program scaffolder,
+  cross-toolchain builder, and a CachyOS/Arch package setup script.
 
 ## Quick start (CachyOS / Arch Linux)
 
@@ -72,6 +85,7 @@ boot.s                     Multiboot1 + Multiboot2 headers, GDT, entry point
 linker.ld                  Kernel linker script (loads at 1 MiB)
 Makefile                   Kernel + userland + initrd build rules
 setup_cachy.sh             Dependency installer for CachyOS/Arch
+third_party/tinycc/        Bundled TinyCC 0.9.28rc (upstream sources, untouched)
 
 kernel/
   kernel.c                 Kernel entry, init sequence, desktop/text main loops
@@ -80,9 +94,12 @@ kernel/
   syscall.c                int 0x80 system call dispatcher
   initrd.s                 .incbin of build/initrd.img
   arch/                    isr.s, idt.c, timer.c, power.c, program.s
-  drivers/                 serial, vga, video, keyboard, mouse, pci, rtc
-  fs/initrd.c              Initrd reader + ramfs (used by the editor)
-  gui/gui.c                Desktop, windows, apps, editor, event loop
+  drivers/                 serial, vga, video, keyboard, mouse, pci, rtc, ata,
+                           ahci, usbmsc, block (ATA/AHCI/USB block devices)
+  fs/initrd.c              Initrd reader + ramfs + unified fs lookup (FAT fallback)
+  fs/fat.c                 FAT12/FAT16/FAT32 read/write filesystem + VFAT LFN
+  gui/gui.c                Desktop, windows, apps, editor, Paint, Files, event loop
+  gui/browser.c            GUI HTML/CSS browser (rendered in a window)
   lib/                     string.c, fmt.c, font8x8.c
   mm/heap.c                Simple free-list heap (up to 0x007F0000)
   net/                     rtl8139.c (NIC driver), net.c (ARP/IP/ICMP/UDP/DHCP/DNS),
@@ -95,12 +112,16 @@ user/
   lib/libc.c               Freestanding libc subset
   user.ld                  User program linker script (base 0x00800000)
   programs/                hello.c, calc.c, sysinfo.c, keytest.c, curl.c, browser.c
-  files/                   Data files packed into the initrd (README.txt)
+  tcc/                     In-OS TinyCC port: driver, freestanding libc/OS shims,
+                           runtime symbol table, embedded virtual headers
+  files/                   Data files packed into the initrd (README.txt, hello.c)
 
 iso/boot/grub/grub.cfg     GRUB menu (graphics, text, safe modes)
 scripts/                   build.sh, make_iso.sh, run_vm.sh, install_usb.sh,
-                           make_vm_disk.sh, new_program.sh
-tools/                     mkinitrd.py, annette-cc standalone compiler driver,
+                           make_vm_disk.sh, make_fat_disk.sh, export_fat.sh,
+                           new_program.sh
+tools/                     mkinitrd.py, mk_tcc_headers.py (embedded C headers),
+                           annette-cc standalone compiler driver,
                            i686-annette-* compiler wrappers
 toolchain/build-toolchain.sh   Optional i686-elf binutils + GCC build
 ```
@@ -119,8 +140,9 @@ make clean
 Outputs:
 
 - `build/annette.elf` - kernel with the initrd embedded
-- `build/initrd.img` - initrd archive (7 files, ~53 KB by default)
+- `build/initrd.img` - initrd archive (9 files, ~248 KB, including `tcc.bin`)
 - `build/user/*.bin` - flat userland binaries
+- `build/tcc/tcc.bin` - in-OS TinyCC compiler binary (~200 KB)
 - `build/annetteos.iso` - bootable ISO (when the ISO target is used)
 
 Useful Makefile variables:
@@ -140,14 +162,17 @@ Useful Makefile variables:
 ./scripts/run_vm.sh --headless     # no window; serial console on stdout
 ./scripts/run_vm.sh --iso          # boot build/annetteos.iso like a CD-ROM
 ./scripts/run_vm.sh --image build/annetteos.img   # boot a raw disk image
+./scripts/run_vm.sh --text --fat build/fat.img    # attach a FAT disk image
+./scripts/run_vm.sh --fat build/fat.img --fat-export build/exported
 ./scripts/run_vm.sh --mem 256M
 ```
 
 `run_vm.sh` adds `-vga std -nic user,model=rtl8139 -no-reboot` and uses KVM
 (`-enable-kvm -cpu host`) automatically when `/dev/kvm` is accessible. In
 windowed mode the kernel log goes to `build/serial.log`; with `--headless`
-it is printed on stdout. If no `DISPLAY`/`WAYLAND_DISPLAY` is set the script
-falls back to headless mode.
+it is printed on stdout (COM1 is also polled for input, so shell commands can
+be piped or typed over the serial connection). If no
+`DISPLAY`/`WAYLAND_DISPLAY` is set the script falls back to headless mode.
 
 You can also use the Makefile directly: `make run` and `make run-text`.
 
@@ -174,12 +199,18 @@ Shell commands (`help` lists them):
 | `help`, `about` | Command list / banner |
 | `clear` | Clear console or terminal window |
 | `echo <text>` | Print text |
-| `ls`, `cat <file>`, `rm <file>` | List, show, remove initrd/ramfs files |
+| `ls [path]`, `cat <file>`, `rm <file>` | List/show/remove initrd, ramfs and FAT files |
+| `pwd`, `cd [dir]` | Show/change the FAT working directory |
+| `mkdir <dir>`, `rmdir <dir>` | Create/remove FAT directories |
+| `write <file> [text]`, `touch <file>` | Write/create files (FAT when mounted, else ramfs) |
+| `mv <src> <dst>` | Rename/move a FAT file or directory |
+| `fat [info\|sync]` | Show FAT volume details or flush cached metadata |
 | `run <prog> [args]` | Run a userland program (`run calc 12 + 30 * 2`) |
+| `tcc [opts] <file.c>`, `tcc -e '<C>'` | Compile and run C in memory (`cc` is an alias) |
 | `curl [options] <url>` | HTTP client example (`run curl` and `curl` are equivalent) |
 | `browser [opts] [url]` | Tiny text web browser (`browser <url>` and `web` also work) |
 | `edit [file]` | Open the GUI editor (Ctrl+S saves to ramfs) |
-| `open <app>` | Open GUI app: `terminal`, `about`, `net`, `video`, `editor`, `browser`, `paint` |
+| `open <app>` | Open GUI app: `terminal`, `about`, `net`, `video`, `editor`, `browser`, `paint`, `files` |
 | `gui`, `startx`, `desktop` | Start the desktop (switches to graphics if possible) |
 | `video [list]`, `video set <WxH>` | Show/change graphics mode |
 | `net` | Show network configuration |
@@ -193,20 +224,148 @@ Shell commands (`help` lists them):
 | `sleep <ms>` | Busy-sleep |
 | `reboot`, `shutdown` | Power control |
 
+### In-OS C compiler (TinyCC)
+
+The bundled TinyCC 0.9.28rc port lives in `third_party/tinycc` and `user/tcc`.
+It is linked into a single freestanding flat binary (`tcc.bin`, about 200 KB,
+included in the initrd) and uses `libtcc`'s in-memory output mode: it parses,
+compiles and relocates the source inside the ring-0 userland address space,
+resolves `main`, runs it, and returns its exit code to the shell. Standard
+headers are compiled into `tcc.bin` as virtual files and conveniently
+available without a toolchain installation:
+
+```text
+annette> tcc hello.c                 # sample source included in the initrd
+annette> tcc hello.c one two         # program argv: hello.c one two
+annette> cc hello.c                  # cc is a shell alias for tcc
+annette> tcc -run hello.c            # -run is accepted for familiarity
+annette> tcc -Iinc -DEXTRA=55 -include stdio.h prog.c
+annette> tcc -e 'int main(void){ return 7; }'
+annette> tcc -include stdio.h -e 'int main(void){ printf("hi\n"); return 0; }'
+```
+
+Sources can come from the initrd (for example `hello.c` or `README.txt`),
+ramfs (`write`/editor), or an attached FAT disk (`write`, File Manager/editor
+saved files, or files copied from the host). The compiler reads the file
+through `SYS_READFILE`, so FAT paths such as `/src/test.c` work from the shell
+and relative header paths are resolved against `-I` directories and the
+embedded headers. Programs receive `argc`/`argv` (the source file or `<eval>`
+is `argv[0]`). Supported options include `-I`, `-D`, `-U`, `-include`,
+`-isystem`, `-nostdinc`, `-w`, `-O*`, `-W*`, `-std=*`, `-f*`, `-m*`, `-g`,
+`-v`, and `-run`; there is intentionally no object/executable file output.
+
+Headers embedded in `tcc.bin` cover the usual freestanding C surface:
+`stddef.h`, `stdarg.h`, `stdbool.h`, `stdint.h`, `inttypes.h`, `limits.h`,
+`stdio.h`, `stdlib.h`, `string.h`, `ctype.h`, `errno.h`, `assert.h`,
+`setjmp.h`, `time.h`, `math.h`, `fcntl.h`, `unistd.h`, `sys/time.h`,
+`sys/mman.h`, and the AnnetteOS `annette.h` syscall API. Generated programs can
+call the exported libc/stdio/string/malloc/qsort/printf/time/math/setjmp
+helpers, the `annette.h` syscalls, and 64-bit integer helpers. Floating point
+uses the x87 stack (no SSE/MMX is required); there is no paging, so generated
+code runs executable straight from the heap and `mmap`/`mprotect` are memory
+allocator/no-op shims rather than virtual-memory operations.
+
+The shell `write` command is convenient for small single-line sources
+(`write r.c 'int main(void){return 7;}'`) but is limited by the 256-byte shell
+line; for larger programs use the GUI editor (ramfs/FAT), copy a source file
+onto a FAT disk from the host, or attach a FAT image containing the file. The
+built-in `hello.c` demonstrates `printf`, `malloc`, `snprintf` and program
+arguments. Host-side build rules compile the TCC core and shims with x87
+flags (`-mno-sse -mno-mmx`), generate `build/tcc/tccdefs_.h` with the host
+`c2str` helper and `build/tcc/tcc_headers.c` with `tools/mk_tcc_headers.py`,
+then link `build/tcc/tcc.elf` into `build/tcc/tcc.bin`.
+
 GUI notes:
 
 - Click desktop icons to open apps (Terminal, System, Network, Video, Editor,
-  Browser, Paint). Drag windows by their title bar; click the red button or
-  taskbar buttons to close/focus.
+  Browser, Paint, Files). Drag windows by their title bar; click the red
+  button or taskbar buttons to close/focus.
+- **Files** (File Manager) lists the mounted FAT volume. Double-click or press
+  Enter to enter a folder or open a file in the Editor; **N** creates a folder,
+  **R** renames, **Delete** removes, **Backspace** goes up. The toolbar has
+  Up, New Folder, Rename, Delete and Refresh. Files opened from Files are
+  loaded from FAT and `Ctrl+S` writes them back to FAT.
 - Shortcuts: **F1** System Information, **F2** Network, **F3** Video,
   **F4** Editor. In the shell/terminal, F1..F4 are forwarded to programs
   (for example `keytest` prints them); while on the desktop with no window
   focused they open the apps.
-- In the editor `Ctrl+S` writes the current buffer to ramfs (visible in `ls`
-  and `cat`). In Paint, click a palette swatch and drag on the canvas to draw;
+- In the editor `Ctrl+S` writes the current buffer to ramfs (or back to FAT
+  when opened from the File Manager). In Paint, click a palette swatch and
+  drag on the canvas to draw;
   use the Brush/Eraser/Line/Rect tools, cycle brush sizes, and click Save
   (or press `Ctrl+S`) to store the canvas as `paint.img` in ramfs. `b`, `e`,
   `l`, `r`, `[` and `]` also select tools/sizes while Paint is focused.
+
+### FAT filesystem and persistent disk images
+
+AnnetteOS includes a self-contained FAT12/FAT16/FAT32 filesystem on top of a
+generic block layer backed by legacy ATA PIO (IDE), AHCI SATA and xHCI USB
+mass-storage drivers. At boot it scans raw disks and MBR primary/extended/GPT
+partitions on every detected block device and mounts the first FAT volume it
+finds. Reads and writes go directly to the disk image, so files created or
+changed in AnnetteOS persist across reboots and can be inspected with normal
+host tools (`mdir`, `mcopy`, `fsck.fat`).
+
+Features include VFAT long file names (create/read/rename/delete),
+subdirectories, readable/writable 8.3 and LFN entries, FAT32 FSInfo updates,
+cluster chain allocation/freeing, and read-only attribute enforcement.
+Mounted FAT files are also visible through `fs_find`/`fs_read`,
+`SYS_READFILE`, and `run` when no ramfs/initrd file shadows them.
+
+Create a test image and boot with it:
+
+```bash
+./scripts/make_fat_disk.sh --type 32 --size 64 --label MYDISK build/fat.img
+./scripts/run_vm.sh --text --fat build/fat.img
+# inside AnnetteOS:
+#   fat info
+#   write hello.txt Hello from FAT
+#   mkdir docs
+#   mv hello.txt docs/hello.txt
+#   cat docs/hello.txt
+#   fat sync
+mdir -i build/fat.img ::/docs
+fsck.fat -n build/fat.img
+```
+
+The shell supports quoting for names with spaces, for example
+`write "My Notes.txt" hello world`.
+
+### File Manager and exporting the FAT image on exit
+
+Start the desktop with a FAT disk attached:
+
+```bash
+./scripts/run_vm.sh --fat build/fat.img
+# inside AnnetteOS: open files   (or click the Files desktop icon)
+```
+
+The File Manager can browse folders, create folders, rename/delete entries,
+and open text files in the Editor where `Ctrl+S` saves them back to the FAT
+image. Changes are flushed to the image immediately (`fat_sync` is called
+after filesystem operations).
+
+When QEMU exits (closing the window or running `shutdown` in AnnetteOS),
+`scripts/run_vm.sh` automatically copies the FAT image's contents to a host
+folder next to the image, e.g. `build/fat.files/`, preserving subdirectories
+and long file names. Override the destination with `--fat-export DIR` or
+`FAT_EXPORT_DIR`:
+
+```bash
+./scripts/run_vm.sh --fat build/fat.img --fat-export build/exported
+# after the VM exits:
+ls build/exported
+```
+
+The same copy can be run manually at any time:
+
+```bash
+./scripts/export_fat.sh build/fat.img build/exported
+```
+
+Export requires `mcopy` from `mtools`. `edit`/Paint saves still use ramfs on
+purpose; their files are visible in `ls` alongside FAT entries, and files
+opened through the File Manager editor save back to FAT.
 
 ## Bootable ISO, VM disk and real hardware
 
@@ -227,18 +386,36 @@ Environment overrides:
 - `XORRISO=path` - xorriso binary
 - `SKIP_BUILD=1` - do not rebuild the kernel first
 
-### USB installer (`sudo ./scripts/install_usb.sh /dev/sdX`)
+### USB installer (`sudo ./scripts/install_usb.sh [--fat] /dev/sdX`)
 
-Builds the ISO if needed, refuses partitions or mounted devices, shows
-`lsblk` information and asks for confirmation (or `--yes`), then writes the
-hybrid ISO with `dd`. **Everything on the target device is erased.**
+Refuses partitions or mounted devices, shows `lsblk` information and asks for
+confirmation (or `--yes`), then writes the selected image with `dd`.
+**Everything on the target device is erased.**
+
+- Default (ISO): builds `build/annetteos.iso` if needed and writes the hybrid
+  BIOS/UEFI ISO. This boots the OS, but the stick itself is ISO9660; attach or
+  install a FAT-formatted disk if you want persistent FAT storage.
+- `--fat`: writes the bootable GPT/FAT32 image from `make_vm_disk.sh`
+  (`build/annetteos.img`, built if needed; use `--image FILE` or pre-build it
+  with `make_vm_disk.sh -s 512M` for a larger volume). The FAT32 ESP is both
+  the boot partition and the writable FAT filesystem mounted by AnnetteOS, so
+  shell files, File Manager folders and Editor saves persist on the same stick.
 
 Real hardware notes:
 
 - UEFI Secure Boot must be disabled (the GRUB included is unsigned).
-- A PS/2 keyboard and mouse are used directly; USB keyboards work only if the
-  firmware provides legacy USB (PS/2) emulation. Do not expect USB HID hotplug
-  support.
+- **Storage**: the kernel probes legacy IDE (ATA PIO), AHCI SATA and xHCI USB
+  mass-storage controllers. The bootable GPT/FAT32 image works on all three:
+  write it to a USB stick with `install_usb.sh --fat`, or to an internal
+  SATA/IDE disk. On UEFI/BIOS setup set SATA to AHCI (or IDE/legacy) mode,
+  not vendor RAID. USB sticks must be on an xHCI root port; USB hubs and
+  EHCI/UHCI-only controllers are not supported. FAT volumes must use
+  512-byte logical sectors. Disks are probed in order ATA, AHCI, then USB,
+  and the first FAT volume found is mounted (so with a stick plus an internal
+  FAT disk, the internal disk wins).
+- A PS/2 keyboard and mouse are used directly; USB keyboards/mice work only
+  if the firmware provides legacy USB (PS/2) emulation. Do not expect USB HID
+  hotplug support.
 - Graphics come from the GRUB framebuffer (VBE/GOP, 1024x768x32 requested) or
   Bochs VBE if present; otherwise the kernel falls back to VGA text.
 - The only network driver is RTL8139 PCI. On most physical machines the
@@ -246,21 +423,26 @@ Real hardware notes:
   RTL8139 card.
 - Kernel logs are written to COM1 (115200 8N1) on all boot paths.
 
-### Bootable VM disk image (`sudo ./scripts/make_vm_disk.sh`)
+### Bootable FAT32 disk image (`sudo ./scripts/make_vm_disk.sh`)
 
 Creates a GPT raw disk image (`build/annetteos.img`, default 160 MiB) with a
 2 MiB BIOS boot partition and a FAT32 EFI System Partition containing GRUB,
 the kernel and `grub.cfg`. It uses `losetup`/`mount`, so it needs root and
 re-executes itself through `sudo`; the resulting image is owned by the calling
-user. Boot it with:
+user. Because the ESP is FAT32, AnnetteOS mounts it as its writable filesystem
+both in QEMU and when the image is booted from a SATA/IDE disk or a USB stick.
+Boot it in QEMU or write it to USB with:
 
 ```bash
 ./scripts/make_vm_disk.sh
 ./scripts/run_vm.sh --image build/annetteos.img
+sudo ./scripts/install_usb.sh --fat --no-build --image build/annetteos.img /dev/sdX
 ```
 
-Use `--no-efi` for a BIOS-only image, `-s 256M` to change the size or
-`-o FILE` to change the output path.
+Use `--no-efi` for a BIOS-only image, `-s 512M` to change the size or
+`-o FILE` to change the output path. The FAT filesystem mounted in AnnetteOS
+is the image's `ANNETTEOS` FAT32 partition; boot files live under `/boot`,
+and user-created files appear at the root of that partition.
 
 ## Writing userland programs
 
@@ -461,6 +643,14 @@ network every 10 ms.
   small ring buffer; `mouse.c`: PS/2 IRQ12 packet decoding.
 - `heap.c`: first-fit free-list allocator with split/coalesce, capped at
   `0x007F0000`; ramfs entries for editor saves live in the initrd layer.
+- `drivers/block.c`: generic sector-addressed block device registry.
+  `drivers/ata.c`: polled ATA PIO LBA28 driver for IDE disks.
+  `drivers/ahci.c`: polled AHCI SATA driver (command list/FIS/PRDT, LBA48
+  read/write/flush) for PCI AHCI controllers.
+  `drivers/usbmsc.c`: polled xHCI USB mass-storage driver (slot/endpoint
+  setup, Bulk-Only Transport SCSI read/write/flush). `fs/fat.c`:
+  FAT12/16/32 filesystem with VFAT LFN, MBR/extended/GPT partition discovery
+  and persistent writes on all block devices.
 - `net/rtl8139.c`: PCI discovery, bus-master DMA RX/TX rings, polling receive;
   `net/net.c`: Ethernet framing, ARP cache, IPv4 checksums, ICMP echo, UDP,
   DHCP client and DNS A-record resolver.
@@ -487,7 +677,22 @@ sorted; offsets point from the start of the image.
   out-of-order reassembly beyond duplicate trimming.
 - GUI redraws the whole screen on changes (software rendering, 8x8 font) and
   uses a fixed set of windows/apps.
-- Initrd is read-only at boot; the editor saves to a separate ramfs.
+- Initrd is read-only at boot; the standalone editor saves to ramfs, while
+  files opened from the FAT File Manager save back to the FAT volume.
+- FAT support accepts only 512-byte logical sectors; it mounts the first FAT
+  volume found (no multi-volume mount table), has no FAT defragmentation or
+  formatting, and does not support exFAT or NTFS. Only the shell/filesystem
+  layer exposes FAT paths (no per-process working directory).
+- Storage drivers are polling-only: legacy ATA PIO uses LBA28 (up to 128 GiB
+  per disk); AHCI SATA and xHCI USB mass storage use 32-bit sector addresses
+  (up to ~2 TiB). The USB driver handles one bulk-only mass-storage device on
+  an xHCI root port (no hubs, EHCI/UHCI, USB HID or hotplug).
+- The in-OS TinyCC compiler only compiles and runs in memory (`TCC_OUTPUT_MEMORY`):
+  it cannot write object files, executables or libraries, there is no dynamic
+  linker or system linker for external `.a`/`.so` files, and the available
+  runtime is the built-in freestanding libc/AnnetteOS symbol table rather than
+  a full hosted C library. Compiled programs share the single ring-0 address
+  space and run synchronously to completion.
 
 ## Troubleshooting
 
@@ -518,3 +723,5 @@ sorted; offsets point from the start of the image.
 
 - `kernel/lib/font8x8.c` contains the public-domain `font8x8_basic` 8x8 font.
 - GRUB2, xorriso, QEMU and the GNU toolchain are external dependencies.
+- `third_party/tinycc` contains TinyCC 0.9.28rc and retains its upstream
+  license; the in-OS driver/shim files live in `user/tcc`.

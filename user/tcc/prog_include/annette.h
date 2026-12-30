@@ -1,0 +1,88 @@
+#ifndef ANNETTE_H
+#define ANNETTE_H
+
+/* AnnetteOS userland SDK API for programs compiled with the built-in TCC.
+ * This mirrors user/include/annette.h but uses ordinary function symbols
+ * instead of GCC inline assembly. */
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define SYS_EXIT     1
+#define SYS_WRITE    2
+#define SYS_GETCHAR  3
+#define SYS_READLINE 4
+#define SYS_UPTIME   5
+#define SYS_READFILE 6
+#define SYS_GETINFO  7
+#define SYS_SLEEP    8
+#define SYS_TICKS    9
+#define SYS_NET_DNS     10
+#define SYS_NET_CONNECT 11
+#define SYS_NET_SEND    12
+#define SYS_NET_RECV    13
+#define SYS_NET_CLOSE   14
+
+#define NET_ERR_NONIC   -1
+#define NET_ERR_TIMEOUT -2
+#define NET_ERR_REFUSED -3
+#define NET_ERR_NOSLOT  -4
+#define NET_ERR_CLOSED  -5
+#define NET_ERR_RESET   -6
+#define NET_ERR_INVAL   -7
+#define NET_ERR_IO      -8
+
+typedef struct {
+    uint32_t uptime_ms;
+    uint32_t ticks;
+    uint32_t mem_upper_kb;
+    uint32_t video_width;
+    uint32_t video_height;
+    uint32_t video_bpp;
+    uint32_t video_graphics;
+    uint32_t initrd_files;
+    uint32_t ramfs_files;
+    uint32_t ip;
+    uint32_t gateway;
+    uint32_t dhcp_bound;
+    uint32_t heap_total;
+    uint32_t heap_used;
+    char video_name[40];
+    char os_name[16];
+    char os_version[8];
+} annette_sysinfo_t;
+
+int sys_write(const char *buf, uint32_t len);
+void sys_exit(int code);
+int sys_getchar(void);
+int sys_readline(char *buf, uint32_t max);
+uint32_t sys_uptime_ms(void);
+uint32_t sys_ticks(void);
+int sys_readfile(const char *name, char *buf, uint32_t max);
+int sys_getinfo(annette_sysinfo_t *info);
+void sys_sleep_ms(uint32_t ms);
+int sys_net_dns(const char *name, uint32_t *ip_out);
+int sys_net_connect(uint32_t ip, uint16_t port, uint32_t timeout_ms);
+int sys_net_send(int handle, const void *buf, uint32_t len);
+int sys_net_recv(int handle, void *buf, uint32_t max);
+int sys_net_close(int handle);
+
+/* libc helpers also exported to TCC-compiled programs */
+size_t strlen(const char *s);
+int strcmp(const char *a, const char *b);
+int strncmp(const char *a, const char *b, size_t n);
+char *strchr(const char *s, int c);
+char *strstr(const char *haystack, const char *needle);
+char *strcpy(char *dst, const char *src);
+char *strncpy(char *dst, const char *src, size_t n);
+void *memcpy(void *dst, const void *src, size_t n);
+void *memset(void *dst, int c, size_t n);
+int atoi(const char *s);
+int putchar(int c);
+int puts(const char *s);
+int printf(const char *fmt, ...);
+int getchar(void);
+int readline(char *buf, int max);
+void format_ip(uint32_t ip, char *out);
+
+#endif

@@ -14,6 +14,7 @@
 #include "shell.h"
 #include "io.h"
 #include "browser.h"
+#include "fat.h"
 
 #define TITLE_H    24
 #define TASKBAR_H  34
@@ -22,7 +23,7 @@
 #define TERM_ROWS  64
 #define EDIT_BUF_SIZE 8192
 
-enum { APP_TERMINAL = 0, APP_ABOUT, APP_NET, APP_VIDEO, APP_EDITOR, APP_BROWSER, APP_PAINT };
+enum { APP_TERMINAL = 0, APP_ABOUT, APP_NET, APP_VIDEO, APP_EDITOR, APP_BROWSER, APP_PAINT, APP_FILES };
 
 typedef struct window window_t;
 struct window {
@@ -39,6 +40,8 @@ struct window {
     int edit_len;
     char edit_name[48];
     char edit_status[96];
+    int edit_is_fat;
+    char edit_fat_path[FAT_PATH_MAX];
     /* network app */
     char net_msg[384];
     void (*draw)(window_t *);
@@ -86,6 +89,7 @@ static void open_video(void);
 static void open_editor(const char *name);
 static void open_browser(const char *url);
 static void open_paint(void);
+static void open_files(void);
 
 static void gui_key_irq(int key) {
     int next = (key_head + 1) % KEY_RING;
@@ -555,6 +559,8 @@ static void open_video(void) {
 static void editor_load(window_t *win, const char *name) {
     memset(win->edit_text, 0, sizeof(win->edit_text));
     win->edit_len = 0;
+    win->edit_is_fat = 0;
+    win->edit_fat_path[0] = 0;
     strncpy(win->edit_name, name, sizeof(win->edit_name) - 1);
     win->edit_name[sizeof(win->edit_name) - 1] = 0;
     const file_entry_t *f = fs_find(name);
@@ -569,13 +575,55 @@ static void editor_load(window_t *win, const char *name) {
     ksnprintf(win->title, sizeof(win->title), "Editor - %.34s", name);
 }
 
+static void editor_load_fat(window_t *win, const char *path) {
+    memset(win->edit_text, 0, sizeof(win->edit_text));
+    win->edit_len = 0;
+    win->edit_is_fat = 1;
+    strncpy(win->edit_fat_path, path, sizeof(win->edit_fat_path) - 1);
+    win->edit_fat_path[sizeof(win->edit_fat_path) - 1] = 0;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    strncpy(win->edit_name, base, sizeof(win->edit_name) - 1);
+    win->edit_name[sizeof(win->edit_name) - 1] = 0;
+    fat_dirent_t de;
+    int r = fat_stat(path, &de);
+    if (r == FAT_OK && !de.is_dir) {
+        int n = (int)MIN(de.size, (uint32_t)(EDIT_BUF_SIZE - 1));
+        if (n > 0) {
+            int got = fat_read_at(path, 0, win->edit_text, (uint32_t)n);
+            if (got < 0) n = 0;
+            else n = got;
+        }
+        win->edit_len = n;
+        win->edit_text[n] = 0;
+        ksnprintf(win->edit_status, sizeof(win->edit_status),
+                  "Loaded %d bytes from FAT - Ctrl+S saves to FAT", n);
+    } else {
+        ksnprintf(win->edit_status, sizeof(win->edit_status), "Cannot read FAT file: %s",
+                  fat_error_str(r));
+    }
+    ksnprintf(win->title, sizeof(win->title), "Editor - %.34s", base);
+}
+
 static void editor_key(window_t *win, int key) {
     if (key == 19) { /* Ctrl+S */
-        int rc = ramfs_write(win->edit_name, win->edit_text, (uint32_t)win->edit_len);
-        if (rc == 0)
-            ksnprintf(win->edit_status, sizeof(win->edit_status), "Saved %d bytes to ramfs:%s", win->edit_len, win->edit_name);
-        else
-            ksnprintf(win->edit_status, sizeof(win->edit_status), "Save failed (%d)", rc);
+        if (win->edit_is_fat) {
+            int r = fat_write_file(win->edit_fat_path, win->edit_text, (uint32_t)win->edit_len);
+            if (r == FAT_OK) {
+                fat_sync();
+                ksnprintf(win->edit_status, sizeof(win->edit_status),
+                          "Saved %d bytes to FAT:%.60s", win->edit_len, win->edit_fat_path);
+            } else {
+                ksnprintf(win->edit_status, sizeof(win->edit_status),
+                          "FAT save failed: %s", fat_error_str(r));
+            }
+        } else {
+            int rc = ramfs_write(win->edit_name, win->edit_text, (uint32_t)win->edit_len);
+            if (rc == 0)
+                ksnprintf(win->edit_status, sizeof(win->edit_status), "Saved %d bytes to ramfs:%s", win->edit_len, win->edit_name);
+            else
+                ksnprintf(win->edit_status, sizeof(win->edit_status), "Save failed (%d)", rc);
+        }
         dirty = 1;
         return;
     }
@@ -659,6 +707,24 @@ static void open_editor(const char *name) {
         win->on_click = 0;
     }
     editor_load(win, name);
+    dirty = 1;
+}
+
+static void open_editor_fat(const char *path) {
+    if (!path || !path[0]) return;
+    window_t *win = 0;
+    int ex = find_app(APP_EDITOR);
+    if (ex >= 0) {
+        win = &windows[ex];
+        focus_window(ex);
+    } else {
+        win = alloc_window(APP_EDITOR, "Editor", 620, 420);
+        if (!win) return;
+        win->draw = editor_draw;
+        win->on_key = editor_key;
+        win->on_click = 0;
+    }
+    editor_load_fat(win, path);
     dirty = 1;
 }
 
@@ -998,6 +1064,538 @@ static void open_paint(void) {
     dirty = 1;
 }
 
+/* ---------------- File Manager app ---------------- */
+#define FM_MAX_ENTRIES 96
+#define FM_TOOLBAR_Y 8
+#define FM_TOOLBAR_H 26
+#define FM_HEADER_Y 64
+#define FM_LIST_Y 80
+#define FM_ROW_H 22
+#define FM_STATUS_H 24
+
+typedef struct {
+    char path[FAT_PATH_MAX];
+    fat_dirent_t entries[FM_MAX_ENTRIES];
+    int count;
+    int sel;
+    int scroll;
+    int input_mode; /* 1 = new folder, 2 = rename */
+    char input[64];
+    int input_len;
+    char status[128];
+    int last_click_row;
+    uint32_t last_click_ms;
+} fm_state_t;
+
+static fm_state_t fm;
+
+static void fm_set_status(const char *msg) {
+    ksnprintf(fm.status, sizeof(fm.status), "%s", msg);
+}
+
+static void fm_join(const char *base, const char *name, char *out, size_t out_size) {
+    if (base[0] == '/' && base[1] == 0)
+        ksnprintf(out, out_size, "/%s", name);
+    else
+        ksnprintf(out, out_size, "%s/%s", base, name);
+}
+
+static int fm_visible_rows(window_t *win) {
+    int rows = (CH(win) - FM_LIST_Y - FM_STATUS_H - 4) / FM_ROW_H;
+    if (rows < 1) rows = 1;
+    return rows;
+}
+
+static int fm_list_cb(const fat_dirent_t *ent, void *ctx) {
+    (void)ctx;
+    if (fm.count >= FM_MAX_ENTRIES) return 1;
+    fm.entries[fm.count++] = *ent;
+    return 0;
+}
+
+static int fm_entry_before(const fat_dirent_t *a, const fat_dirent_t *b) {
+    if (a->is_dir != b->is_dir) return a->is_dir > b->is_dir;
+    int c = strcasecmp(a->name, b->name);
+    if (c != 0) return c < 0;
+    return strcmp(a->name, b->name) < 0;
+}
+
+static void fm_sort_entries(void) {
+    for (int i = 0; i < fm.count - 1; i++) {
+        for (int j = i + 1; j < fm.count; j++) {
+            if (!fm_entry_before(&fm.entries[i], &fm.entries[j])) {
+                fat_dirent_t tmp = fm.entries[i];
+                fm.entries[i] = fm.entries[j];
+                fm.entries[j] = tmp;
+            }
+        }
+    }
+}
+
+static void fm_clamp_selection(int rows) {
+    if (fm.count == 0) {
+        fm.sel = -1;
+        fm.scroll = 0;
+        return;
+    }
+    if (fm.sel < 0) fm.sel = 0;
+    if (fm.sel >= fm.count) fm.sel = fm.count - 1;
+    if (fm.scroll > fm.sel) fm.scroll = fm.sel;
+    if (fm.sel >= fm.scroll + rows) fm.scroll = fm.sel - rows + 1;
+    if (fm.scroll < 0) fm.scroll = 0;
+    if (fm.scroll > fm.count - rows) fm.scroll = fm.count > rows ? fm.count - rows : 0;
+}
+
+static void fm_refresh(window_t *win) {
+    if (!fm.path[0]) strcpy(fm.path, "/");
+    fm.count = 0;
+    if (fm.sel < 0) fm.sel = 0;
+    if (!fat_mounted()) {
+        fm.sel = -1;
+        fm.scroll = 0;
+        fm_set_status("No FAT volume mounted - start QEMU with: run_vm.sh --fat image.img");
+        dirty = 1;
+        return;
+    }
+    fat_dirent_t de;
+    int r = fat_stat(fm.path, &de);
+    if (r != FAT_OK || !de.is_dir) {
+        strcpy(fm.path, "/");
+        r = fat_list("/", fm_list_cb, 0);
+    } else {
+        r = fat_list(fm.path, fm_list_cb, 0);
+    }
+    if (r != FAT_OK) {
+        fm.count = 0;
+        fm.sel = -1;
+        fm.scroll = 0;
+        char b[96];
+        ksnprintf(b, sizeof(b), "Cannot list %.80s: %s", fm.path, fat_error_str(r));
+        fm_set_status(b);
+        dirty = 1;
+        return;
+    }
+    fm_sort_entries();
+    fm_clamp_selection(win ? fm_visible_rows(win) : 12);
+    dirty = 1;
+}
+
+static void fm_go_up(window_t *win) {
+    if (!strcmp(fm.path, "/")) {
+        fm_set_status("Already at FAT root");
+        dirty = 1;
+        return;
+    }
+    char *slash = strrchr(fm.path, '/');
+    if (!slash || slash == fm.path) strcpy(fm.path, "/");
+    else *slash = 0;
+    fm.sel = 0;
+    fm.scroll = 0;
+    fm_refresh(win);
+    char b[96];
+    ksnprintf(b, sizeof(b), "Opened %.70s (%d items)", fm.path, fm.count);
+    fm_set_status(b);
+}
+
+static void fm_selected_path(char *out, size_t out_size) {
+    if (fm.sel < 0 || fm.sel >= fm.count) {
+        out[0] = 0;
+        return;
+    }
+    fm_join(fm.path, fm.entries[fm.sel].name, out, out_size);
+}
+
+static void fm_open_selected(window_t *win) {
+    if (fm.sel < 0 || fm.sel >= fm.count) {
+        fm_set_status("Select a file or folder first");
+        dirty = 1;
+        return;
+    }
+    char full[FAT_PATH_MAX];
+    fm_selected_path(full, sizeof(full));
+    fat_dirent_t *ent = &fm.entries[fm.sel];
+    if (ent->is_dir) {
+        strncpy(fm.path, full, sizeof(fm.path) - 1);
+        fm.path[sizeof(fm.path) - 1] = 0;
+        fm.sel = 0;
+        fm.scroll = 0;
+        fm_refresh(win);
+        char b[96];
+        ksnprintf(b, sizeof(b), "Opened %.70s (%d items)", fm.path, fm.count);
+        fm_set_status(b);
+    } else {
+        open_editor_fat(full);
+        char b[112];
+        ksnprintf(b, sizeof(b), "Opened %.70s in Editor", full);
+        fm_set_status(b);
+    }
+    dirty = 1;
+}
+
+static void fm_begin_input(int mode) {
+    if (!fat_mounted()) {
+        fm_set_status("No FAT volume mounted");
+        dirty = 1;
+        return;
+    }
+    if (mode == 2) {
+        if (fm.sel < 0 || fm.sel >= fm.count) {
+            fm_set_status("Select a file or folder to rename");
+            dirty = 1;
+            return;
+        }
+    }
+    fm.input_mode = mode;
+    fm.input_len = 0;
+    fm.input[0] = 0;
+    fm_set_status(mode == 1 ? "Enter a name for the new folder" : "Enter the new name");
+    dirty = 1;
+}
+
+static void fm_apply_input(window_t *win) {
+    if (fm.input_len == 0) {
+        fm_set_status("Name cannot be empty");
+        dirty = 1;
+        return;
+    }
+    fm.input[fm.input_len] = 0;
+    char target[FAT_PATH_MAX];
+    fm_join(fm.path, fm.input, target, sizeof(target));
+    char oldpath[FAT_PATH_MAX];
+    oldpath[0] = 0;
+    if (fm.input_mode == 2) fm_selected_path(oldpath, sizeof(oldpath));
+    int r;
+    char b[160];
+    if (fm.input_mode == 1) {
+        r = fat_mkdir(target);
+        if (r == FAT_OK) {
+            fat_sync();
+            ksnprintf(b, sizeof(b), "Created folder %.110s", target);
+        } else {
+            ksnprintf(b, sizeof(b), "mkdir failed: %s", fat_error_str(r));
+        }
+    } else {
+        r = fat_rename(oldpath, target);
+        if (r == FAT_OK) {
+            fat_sync();
+            ksnprintf(b, sizeof(b), "Renamed %.55s -> %.55s", oldpath, target);
+        } else {
+            ksnprintf(b, sizeof(b), "rename failed: %s", fat_error_str(r));
+        }
+    }
+    if (r == FAT_OK) {
+        fm.input_mode = 0;
+        fm.input_len = 0;
+        fm_refresh(win);
+    }
+    fm_set_status(b);
+    dirty = 1;
+}
+
+static void fm_delete_selected(window_t *win) {
+    if (!fat_mounted()) {
+        fm_set_status("No FAT volume mounted");
+        dirty = 1;
+        return;
+    }
+    if (fm.sel < 0 || fm.sel >= fm.count) {
+        fm_set_status("Select a file or folder to delete");
+        dirty = 1;
+        return;
+    }
+    char full[FAT_PATH_MAX];
+    fm_selected_path(full, sizeof(full));
+    int is_dir = fm.entries[fm.sel].is_dir;
+    int r = is_dir ? fat_rmdir(full) : fat_delete(full);
+    char b[160];
+    if (r == FAT_OK) {
+        fat_sync();
+        ksnprintf(b, sizeof(b), "Deleted %.120s", full);
+        fm_refresh(win);
+    } else if (r == FAT_ENOTEMPTY) {
+        ksnprintf(b, sizeof(b), "Folder is not empty: %.100s", full);
+    } else {
+        ksnprintf(b, sizeof(b), "Delete failed: %s", fat_error_str(r));
+    }
+    fm_set_status(b);
+    dirty = 1;
+}
+
+static void fm_draw(window_t *win) {
+    int x = CX(win), y = CY(win), w = CW(win), h = CH(win);
+    fb_fill_rect(x, y, w, h, 0x0F172A);
+
+    int tb = y + FM_TOOLBAR_Y;
+    draw_button(x + 8, tb, 46, FM_TOOLBAR_H, "Up", 1);
+    draw_button(x + 60, tb, 96, FM_TOOLBAR_H, "New Folder", 1);
+    draw_button(x + 162, tb, 72, FM_TOOLBAR_H, "Rename", 1);
+    draw_button(x + 240, tb, 64, FM_TOOLBAR_H, "Delete", 1);
+    draw_button(x + 310, tb, 70, FM_TOOLBAR_H, "Refresh", 1);
+    if (fm.input_mode) {
+        draw_button(x + 386, tb, 52, FM_TOOLBAR_H, "OK", 1);
+        draw_button(x + 444, tb, 62, FM_TOOLBAR_H, "Cancel", 1);
+    }
+
+    char line[192];
+    const fat_info_t *fi = fat_get_info();
+    if (fi) {
+        ksnprintf(line, sizeof(line), "FAT%d  %s  Path: %s  (%d items)",
+                  fi->fat_type, fi->label[0] ? fi->label : "NO NAME", fm.path, fm.count);
+    } else {
+        ksnprintf(line, sizeof(line), "No FAT volume mounted");
+    }
+    draw_text_clipped(x + 10, y + 42, line, (w - 20) / 8, 0x93C5FD, 0x0F172A);
+
+    /* Column header */
+    int hy = y + FM_HEADER_Y;
+    fb_fill_rect(x + 6, hy - 3, w - 12, 1, 0x1E293B);
+    fb_draw_text(x + 34, hy + 4, "Name", 0x94A3B8, 0x0F172A, 1, 0);
+    fb_draw_text(x + w - 148, hy + 4, "Type", 0x94A3B8, 0x0F172A, 1, 0);
+    fb_draw_text(x + w - 76, hy + 4, "Size", 0x94A3B8, 0x0F172A, 1, 0);
+    fb_fill_rect(x + 6, hy + 17, w - 12, 1, 0x1E293B);
+
+    int list_y = y + FM_LIST_Y;
+    int rows = fm_visible_rows(win);
+    fm_clamp_selection(rows);
+    int list_bottom = y + h - FM_STATUS_H;
+    if (!fat_mounted()) {
+        fb_draw_text(x + 18, list_y + 18, "No FAT disk attached.", 0xF87171, 0x0F172A, 1, 1);
+        fb_draw_text(x + 18, list_y + 38, "Launch QEMU with --fat <fat-image>.", 0x94A3B8, 0x0F172A, 1, 1);
+    } else if (fm.count == 0) {
+        fb_draw_text(x + 18, list_y + 18, "(empty folder)", 0x94A3B8, 0x0F172A, 1, 1);
+    } else {
+        int cmx = cursor_x - CX(win), cmy = cursor_y - CY(win);
+        for (int r = 0; r < rows; r++) {
+            int idx = fm.scroll + r;
+            if (idx >= fm.count) break;
+            int ry = list_y + r * FM_ROW_H;
+            int hover = point_in(cmx, cmy, 6, ry, w - 20, FM_ROW_H - 2);
+            uint32_t bg = (idx == fm.sel) ? 0x1D4ED8 : (hover ? 0x1E293B : 0x0F172A);
+            if (bg != 0x0F172A) fb_fill_rect(x + 6, ry, w - 20, FM_ROW_H - 2, bg);
+            const fat_dirent_t *ent = &fm.entries[idx];
+            /* Folder / file badge */
+            uint32_t badge = ent->is_dir ? 0xD97706 : 0x0EA5E9;
+            fb_fill_rect(x + 12, ry + 4, 14, 14, badge);
+            fb_draw_char(x + 16, ry + 7, ent->is_dir ? 'D' : 'F', 0xFFFFFF, badge, 1, 0);
+            int name_chars = (w - 200) / 8;
+            if (name_chars < 4) name_chars = 4;
+            draw_text_clipped(x + 34, ry + 7, ent->name, name_chars, 0xE2E8F0, bg);
+            const char *type = ent->is_dir ? "Folder" : "File";
+            fb_draw_text(x + w - 148, ry + 7, type, ent->is_dir ? 0xFBBF24 : 0x7DD3FC, bg, 1, 0);
+            if (ent->is_dir) {
+                fb_draw_text(x + w - 76, ry + 7, "<DIR>", 0x94A3B8, bg, 1, 0);
+            } else {
+                char sbuf[24];
+                ksnprintf(sbuf, sizeof(sbuf), "%u B", ent->size);
+                fb_draw_text(x + w - 76, ry + 7, sbuf, 0xE2E8F0, bg, 1, 0);
+            }
+        }
+        /* Scrollbar track */
+        int max_scroll = fm.count > rows ? fm.count - rows : 0;
+        if (max_scroll > 0) {
+            int track_x = x + w - 11;
+            int track_y = list_y;
+            int track_h = rows * FM_ROW_H;
+            fb_fill_rect(track_x, track_y, 5, track_h, 0x1E293B);
+            int thumb_h = track_h * rows / fm.count;
+            if (thumb_h < 18) thumb_h = 18;
+            int thumb_y = track_y + (track_h - thumb_h) * fm.scroll / max_scroll;
+            fb_fill_rect(track_x, thumb_y, 5, thumb_h, 0x60A5FA);
+        }
+    }
+    (void)list_bottom;
+
+    /* Input prompt overlay */
+    if (fm.input_mode) {
+        int bw = w - 80;
+        if (bw > 460) bw = 460;
+        if (bw < 240) bw = 240;
+        int bh = 112;
+        int bx = x + (w - bw) / 2;
+        int by = y + (h - bh) / 2;
+        fb_fill_rect(bx + 4, by + 4, bw, bh, 0x07101F);
+        fb_fill_rect(bx, by, bw, bh, 0x1E293B);
+        fb_draw_rect(bx, by, bw, bh, 0x60A5FA);
+        const char *label = fm.input_mode == 1 ? "New folder name:" : "Rename to:";
+        fb_draw_text(bx + 14, by + 14, label, 0xE2E8F0, 0x1E293B, 1, 0);
+        fb_fill_rect(bx + 14, by + 38, bw - 28, 28, 0x0B1220);
+        fb_draw_rect(bx + 14, by + 38, bw - 28, 28, 0x475569);
+        draw_text_clipped(bx + 22, by + 48, fm.input, (bw - 44) / 8, 0xFFFFFF, 0x0B1220);
+        if (((timer_ms() / 500) & 1) && fm.input_len < (int)sizeof(fm.input) - 1)
+            fb_fill_rect(bx + 22 + fm.input_len * 8, by + 48, 2, 10, 0xFFFFFF);
+        fb_draw_text(bx + 14, by + 82, "Enter = confirm   Esc = cancel", 0x94A3B8, 0x1E293B, 1, 0);
+    }
+
+    /* Status bar */
+    int sy = y + h - FM_STATUS_H;
+    fb_fill_rect(x, sy, w, FM_STATUS_H, 0x1E293B);
+    if (fm.status[0]) {
+        draw_text_clipped(x + 8, sy + 8, fm.status, (w - 16) / 8, 0x94A3B8, 0x1E293B);
+    } else {
+        draw_text_clipped(x + 8, sy + 8,
+            "Double-click/Enter opens | N new folder | R rename | Del delete | Backspace up",
+            (w - 16) / 8, 0x94A3B8, 0x1E293B);
+    }
+}
+
+static void fm_click(window_t *win, int mx, int my) {
+    if (fm.input_mode) {
+        int tb = FM_TOOLBAR_Y;
+        if (my >= tb && my < tb + FM_TOOLBAR_H) {
+            if (point_in(mx, my, 386, tb, 52, FM_TOOLBAR_H)) {
+                fm_apply_input(win);
+            } else if (point_in(mx, my, 444, tb, 62, FM_TOOLBAR_H)) {
+                fm.input_mode = 0;
+                fm.input_len = 0;
+                fm_set_status("Cancelled");
+                dirty = 1;
+            }
+        }
+        return;
+    }
+    int tb = FM_TOOLBAR_Y;
+    if (my >= tb && my < tb + FM_TOOLBAR_H) {
+        if (point_in(mx, my, 8, tb, 46, FM_TOOLBAR_H)) {
+            fm_go_up(win);
+        } else if (point_in(mx, my, 60, tb, 96, FM_TOOLBAR_H)) {
+            fm_begin_input(1);
+        } else if (point_in(mx, my, 162, tb, 72, FM_TOOLBAR_H)) {
+            fm_begin_input(2);
+        } else if (point_in(mx, my, 240, tb, 64, FM_TOOLBAR_H)) {
+            fm_delete_selected(win);
+        } else if (point_in(mx, my, 310, tb, 70, FM_TOOLBAR_H)) {
+            fm_refresh(win);
+            if (fat_mounted()) {
+                char b[96];
+                ksnprintf(b, sizeof(b), "Refreshed %.70s (%d items)", fm.path, fm.count);
+                fm_set_status(b);
+            }
+            dirty = 1;
+        }
+        return;
+    }
+    if (my >= FM_LIST_Y && my < CH(win) - FM_STATUS_H) {
+        int row = (my - FM_LIST_Y) / FM_ROW_H;
+        int idx = fm.scroll + row;
+        int rows = fm_visible_rows(win);
+        if (row >= 0 && row < rows && idx >= 0 && idx < fm.count) {
+            uint32_t now = timer_ms();
+            int dbl = (fm.last_click_row == idx &&
+                       (uint32_t)(now - fm.last_click_ms) < 500u);
+            fm.sel = idx;
+            fm.last_click_row = idx;
+            fm.last_click_ms = now;
+            if (dbl) {
+                fm.last_click_row = -1;
+                fm_open_selected(win);
+            } else {
+                const fat_dirent_t *ent = &fm.entries[idx];
+                char b[128];
+                if (ent->is_dir)
+                    ksnprintf(b, sizeof(b), "Selected folder: %.80s", ent->name);
+                else
+                    ksnprintf(b, sizeof(b), "Selected file: %.80s (%u bytes)", ent->name, ent->size);
+                fm_set_status(b);
+            }
+            dirty = 1;
+        }
+    }
+}
+
+static void fm_key(window_t *win, int key) {
+    if (fm.input_mode) {
+        if (key == '\n') {
+            fm_apply_input(win);
+        } else if (key == 27) {
+            fm.input_mode = 0;
+            fm.input_len = 0;
+            fm_set_status("Cancelled");
+            dirty = 1;
+        } else if (key == '\b' || key == 127) {
+            if (fm.input_len > 0) {
+                fm.input_len--;
+                fm.input[fm.input_len] = 0;
+                dirty = 1;
+            }
+        } else if (key >= 32 && key < 127 && fm.input_len < (int)sizeof(fm.input) - 1) {
+            char c = (char)key;
+            if (c != '/' && c != '\\') {
+                fm.input[fm.input_len++] = c;
+                fm.input[fm.input_len] = 0;
+                dirty = 1;
+            }
+        }
+        return;
+    }
+    int rows = fm_visible_rows(win);
+    if (key == KEY_UP) {
+        if (fm.sel > 0) fm.sel--;
+    } else if (key == KEY_DOWN) {
+        if (fm.sel < fm.count - 1) fm.sel++;
+    } else if (key == KEY_PGUP) {
+        fm.sel -= rows;
+        if (fm.sel < 0) fm.sel = 0;
+    } else if (key == KEY_PGDN) {
+        fm.sel += rows;
+        if (fm.sel >= fm.count) fm.sel = fm.count > 0 ? fm.count - 1 : -1;
+    } else if (key == KEY_HOME) {
+        fm.sel = fm.count > 0 ? 0 : -1;
+    } else if (key == KEY_END) {
+        fm.sel = fm.count > 0 ? fm.count - 1 : -1;
+    } else if (key == '\n') {
+        fm_open_selected(win);
+        return;
+    } else if (key == '\b' || key == 127) {
+        fm_go_up(win);
+        return;
+    } else if (key == KEY_DELETE || key == 'd' || key == 'D') {
+        fm_delete_selected(win);
+        return;
+    } else if (key == 'n' || key == 'N') {
+        fm_begin_input(1);
+        return;
+    } else if (key == 'r' || key == 'R') {
+        fm_begin_input(2);
+        return;
+    } else {
+        return;
+    }
+    fm_clamp_selection(rows);
+    if (fm.sel >= 0 && fm.sel < fm.count) {
+        const fat_dirent_t *ent = &fm.entries[fm.sel];
+        char b[128];
+        ksnprintf(b, sizeof(b), "%s: %.80s (%u bytes)", ent->is_dir ? "Folder" : "File",
+                  ent->name, ent->size);
+        fm_set_status(b);
+    }
+    dirty = 1;
+}
+
+static void open_files(void) {
+    int ex = find_app(APP_FILES);
+    if (ex >= 0) {
+        fm_refresh(&windows[ex]);
+        focus_window(ex);
+        return;
+    }
+    if (!fm.path[0]) strcpy(fm.path, "/");
+    fm.input_mode = 0;
+    fm.input_len = 0;
+    fm.sel = 0;
+    fm.scroll = 0;
+    fm.last_click_row = -1;
+    window_t *win = alloc_window(APP_FILES, "File Manager", 700, 480);
+    if (!win) return;
+    win->draw = fm_draw;
+    win->on_key = fm_key;
+    win->on_click = fm_click;
+    fm_refresh(win);
+    char b[96];
+    ksnprintf(b, sizeof(b), "%s - %d items", fm.path, fm.count);
+    fm_set_status(b);
+    dirty = 1;
+}
+
 /* ---------------- app dispatcher & shell hooks ---------------- */
 static void open_app(int app) {
     switch (app) {
@@ -1013,6 +1611,7 @@ static void open_app(int app) {
     }
     case APP_BROWSER: open_browser(""); break;
     case APP_PAINT: open_paint(); break;
+    case APP_FILES: open_files(); break;
     default: break;
     }
 }
@@ -1026,6 +1625,8 @@ void gui_shell_open_app(const char *app) {
     else if (!strcmp(app, "editor") || !strcmp(app, "edit")) open_editor("untitled.txt");
     else if (!strcmp(app, "browser") || !strcmp(app, "web")) open_browser("");
     else if (!strcmp(app, "paint") || !strcmp(app, "draw")) open_paint();
+    else if (!strcmp(app, "files") || !strcmp(app, "filemanager") ||
+             !strcmp(app, "file-manager") || !strcmp(app, "fm")) open_files();
 }
 
 void gui_shell_open_browser(const char *url) {
@@ -1058,12 +1659,15 @@ static const icon_def_t desktop_icons[] = {
     { APP_EDITOR,   "Editor",   0xDB2777, 'E' },
     { APP_BROWSER,  "Browser",  0x0EA5E9, 'W' },
     { APP_PAINT,    "Paint",    0xEA580C, 'P' },
+    { APP_FILES,    "Files",    0x0891B2, 'F' },
 };
 #define N_ICONS ((int)ARRAY_LEN(desktop_icons))
 
 static void icon_rect(int i, int *x, int *y, int *w, int *h) {
-    *x = 12;
-    *y = 16 + i * 74;
+    int col = i / 7;
+    int row = i % 7;
+    *x = 12 + col * 100;
+    *y = 16 + row * 74;
     *w = 88;
     *h = 72;
 }

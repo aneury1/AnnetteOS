@@ -4,6 +4,9 @@
 # Usage: scripts/run_vm.sh [options]
 #   --iso               boot build/annetteos.iso like a real CD/DVD (builds it if needed)
 #   --image FILE        boot a raw disk image created by scripts/make_vm_disk.sh
+#   --fat FILE          attach a FAT12/16/32 disk image (kernel/ISO modes)
+#   --fat-export DIR    copy FAT image contents to DIR when QEMU exits
+#                       (default: $FAT_EXPORT_DIR or <image>.files)
 #   --text              kernel mode: force text console (passes "text")
 #   --nogui             kernel mode: start in framebuffer/text console without GUI
 #   --headless          no graphical window; serial console on stdio
@@ -23,8 +26,10 @@ APPEND=""
 HEADLESS=0
 ISO="${ISO_OUT:-$ROOT/build/annetteos.iso}"
 IMAGE=""
+FAT_IMAGE=""
+FAT_EXPORT=""
 
-usage() { sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -32,6 +37,12 @@ while [[ $# -gt 0 ]]; do
         --image)
             [[ $# -ge 2 ]] || { echo "run_vm.sh: --image needs a file" >&2; exit 2; }
             MODE=image; IMAGE="$2"; shift ;;
+        --fat)
+            [[ $# -ge 2 ]] || { echo "run_vm.sh: --fat needs a disk image file" >&2; exit 2; }
+            FAT_IMAGE="$2"; shift ;;
+        --fat-export)
+            [[ $# -ge 2 ]] || { echo "run_vm.sh: --fat-export needs a folder" >&2; exit 2; }
+            FAT_EXPORT="$2"; shift ;;
         --text) APPEND="$APPEND text" ;;
         --nogui) APPEND="$APPEND nogui" ;;
         --headless) HEADLESS=1 ;;
@@ -69,6 +80,10 @@ case "$MODE" in
             make -j"$(nproc 2>/dev/null || echo 2)" all
         fi
         QEMU_ARGS+=(-kernel build/annette.elf)
+        if [[ -n "$FAT_IMAGE" ]]; then
+            [[ -f "$FAT_IMAGE" ]] || { echo "run_vm.sh: FAT image '$FAT_IMAGE' not found" >&2; exit 1; }
+            QEMU_ARGS+=(-drive "file=$FAT_IMAGE,format=raw,if=ide")
+        fi
         if [[ -n "${APPEND// /}" ]]; then
             QEMU_ARGS+=(-append "$APPEND")
         fi
@@ -79,6 +94,10 @@ case "$MODE" in
             ./scripts/make_iso.sh
         fi
         QEMU_ARGS+=(-cdrom "$ISO" -boot d)
+        if [[ -n "$FAT_IMAGE" ]]; then
+            [[ -f "$FAT_IMAGE" ]] || { echo "run_vm.sh: FAT image '$FAT_IMAGE' not found" >&2; exit 1; }
+            QEMU_ARGS+=(-drive "file=$FAT_IMAGE,format=raw,if=ide,index=1")
+        fi
         if [[ -n "${APPEND// /}" ]]; then
             echo "run_vm.sh: note: --text/--nogui are ignored in --iso mode (use the GRUB menu)" >&2
         fi
@@ -86,6 +105,10 @@ case "$MODE" in
     image)
         [[ -f "$IMAGE" ]] || { echo "run_vm.sh: disk image '$IMAGE' not found" >&2; exit 1; }
         QEMU_ARGS+=(-drive "file=$IMAGE,format=raw,if=ide" -boot c)
+        if [[ -n "$FAT_IMAGE" ]]; then
+            [[ -f "$FAT_IMAGE" ]] || { echo "run_vm.sh: FAT image '$FAT_IMAGE' not found" >&2; exit 1; }
+            QEMU_ARGS+=(-drive "file=$FAT_IMAGE,format=raw,if=ide,index=1")
+        fi
         if [[ -n "${APPEND// /}" ]]; then
             echo "run_vm.sh: note: --text/--nogui are ignored in --image mode (use the GRUB menu)" >&2
         fi
@@ -105,4 +128,29 @@ printf '\n'
 if [[ "$HEADLESS" == "0" ]]; then
     printf 'run_vm.sh: kernel log is written to build/serial.log\n'
 fi
-exec "$QEMU" "${QEMU_ARGS[@]}"
+if [[ -n "$FAT_IMAGE" && -n "$FAT_EXPORT" ]]; then
+    export FAT_EXPORT_DIR="$FAT_EXPORT"
+fi
+
+# Copy the attached FAT image's files to a host folder whenever this script
+# exits (shutdown from AnnetteOS, closing the QEMU window, Ctrl+C, ...).
+fat_exported=0
+export_fat_on_exit() {
+    [[ -n "$FAT_IMAGE" && "$fat_exported" == "0" ]] || return 0
+    fat_exported=1
+    if command -v mcopy >/dev/null 2>&1; then
+        ./scripts/export_fat.sh "$FAT_IMAGE" ${FAT_EXPORT:+"$FAT_EXPORT"} || true
+    else
+        echo "run_vm.sh: mtools not found; skipping FAT export to host folder" >&2
+        echo "run_vm.sh: image still contains the files: $FAT_IMAGE" >&2
+    fi
+}
+trap export_fat_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+set +e
+"$QEMU" "${QEMU_ARGS[@]}"
+qemu_rc=$?
+set -e
+exit "$qemu_rc"

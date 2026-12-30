@@ -2,6 +2,7 @@
 #include "kernel.h"
 #include "mm.h"
 #include "string.h"
+#include "fat.h"
 
 extern const uint8_t _initrd_start[];
 extern const uint8_t _initrd_end[];
@@ -110,7 +111,11 @@ int ramfs_remove(const char *name) {
     return -1;
 }
 
-const file_entry_t *fs_find(const char *name) {
+int fs_is_initrd(const file_entry_t *f) {
+    return f >= initrd_files && f < initrd_files + initrd_nfiles;
+}
+
+const file_entry_t *fs_find_virtual(const char *name) {
     if (!name) return 0;
     for (int i = 0; i < RAMFS_MAX_FILES; i++) {
         if (ramfs[i].used && strcmp(ramfs[i].name, name) == 0) {
@@ -120,6 +125,77 @@ const file_entry_t *fs_find(const char *name) {
     for (int i = 0; i < initrd_nfiles; i++) {
         if (strcmp(initrd_files[i].name, name) == 0) return &initrd_files[i];
     }
+    return 0;
+}
+
+/* Static view for files loaded from FAT.  Callers copy/use the data before
+ * invoking fs_find() again, matching the existing ramfs/initrd contract. */
+static file_entry_t fat_view;
+static uint8_t *fat_view_data;
+static uint32_t fat_view_cap;
+
+static const file_entry_t *fs_find_fat(const char *name) {
+    if (!fat_mounted()) return 0;
+    fat_dirent_t de;
+    if (fat_stat(name, &de) != FAT_OK || de.is_dir) return 0;
+    uint32_t size = de.size;
+    if (size > PROGRAM_MAX_SIZE) return 0;
+    if (size > fat_view_cap) {
+        uint8_t *p = (uint8_t *)kmalloc(size ? size : 1);
+        if (!p) return 0;
+        if (fat_view_data) kfree(fat_view_data);
+        fat_view_data = p;
+        fat_view_cap = size ? size : 1;
+    }
+    uint32_t got = 0;
+    if (fat_read_file(name, fat_view_data, size, &got) != FAT_OK || got != size) return 0;
+    memset(&fat_view, 0, sizeof(fat_view));
+    strncpy(fat_view.name, de.name, FILE_NAME_LEN - 1);
+    fat_view.name[FILE_NAME_LEN - 1] = 0;
+    fat_view.data = fat_view_data;
+    fat_view.size = size;
+    return &fat_view;
+}
+
+const file_entry_t *fs_find(const char *name) {
+    const file_entry_t *f = fs_find_virtual(name);
+    if (f) return f;
+    return fs_find_fat(name);
+}
+
+int fs_stat(const char *name, uint32_t *size) {
+    if (!name) return -1;
+    const file_entry_t *f = fs_find_virtual(name);
+    if (f) {
+        if (size) *size = f->size;
+        return 0;
+    }
+    if (!fat_mounted()) return -1;
+    fat_dirent_t de;
+    if (fat_stat(name, &de) != FAT_OK || de.is_dir) return -1;
+    if (size) *size = de.size;
+    return 0;
+}
+
+int fs_read(const char *name, void *buf, uint32_t cap, uint32_t *out_size) {
+    if (out_size) *out_size = 0;
+    if (!name) return -1;
+    const file_entry_t *f = fs_find_virtual(name);
+    if (f) {
+        uint32_t n = MIN(f->size, cap);
+        if (n && !buf) return -1;
+        if (n) memcpy(buf, f->data, n);
+        if (out_size) *out_size = n;
+        return 0;
+    }
+    if (!fat_mounted()) return -1;
+    fat_dirent_t de;
+    if (fat_stat(name, &de) != FAT_OK || de.is_dir) return -1;
+    if (de.size > cap) de.size = cap;
+    if (de.size && !buf) return -1;
+    int n = de.size ? fat_read_at(name, 0, buf, de.size) : 0;
+    if (n < 0) return -1;
+    if (out_size) *out_size = (uint32_t)n;
     return 0;
 }
 

@@ -11,6 +11,7 @@ LD      := $(CROSS)ld
 OBJCOPY := $(CROSS)objcopy
 PYTHON  ?= python3
 QEMU    ?= qemu-system-i386
+HOSTCC  ?= gcc
 
 BUILD   := build
 KERNEL  := $(BUILD)/annette.elf
@@ -36,8 +37,30 @@ PROG_SRCS  := $(wildcard user/programs/*.c)
 PROG_NAMES := $(notdir $(basename $(PROG_SRCS)))
 USER_BINS  := $(patsubst %,$(BUILD)/user/%.bin,$(PROG_NAMES))
 DATA_FILES := $(wildcard user/files/*)
+
+# ---------------- in-OS TinyCC compiler ----------------
+# Bundled TinyCC 0.9.28rc built freestanding, with AnnetteOS syscall/libc shims
+# and embedded virtual headers.  It compiles/runs C in memory (TCC_OUTPUT_MEMORY).
+TCC_BUILD      := $(BUILD)/tcc
+TCC_BIN        := $(TCC_BUILD)/tcc.bin
+TCC_EXE        := $(TCC_BUILD)/tcc.elf
+TCC_CORE_SRCS  := libtcc.c tccpp.c tccgen.c tccdbg.c tccelf.c tccasm.c \
+                  tccrun.c i386-gen.c i386-link.c i386-asm.c
+TCC_CORE_OBJS  := $(patsubst %.c,$(TCC_BUILD)/%.o,$(TCC_CORE_SRCS))
+TCC_APP_SRCS   := main.c tcc_libc.c tcc_syms.c tcc_register.c
+TCC_APP_OBJS   := $(patsubst %.c,$(TCC_BUILD)/%.o,$(TCC_APP_SRCS))
+TCC_CFLAGS     := -m32 -ffreestanding -Os -fno-stack-protector -fno-pie -fno-pic \
+                  -fno-builtin -mno-sse -mno-mmx -fno-asynchronous-unwind-tables \
+                  -fno-omit-frame-pointer -ffunction-sections -fdata-sections
+TCC_INCS       := -Iuser/tcc/include -Iuser/tcc/prog_include -Iuser/tcc \
+                  -I$(TCC_BUILD) -Ithird_party/tinycc
+TCC_PROG_HEADERS := $(wildcard user/tcc/prog_include/*.h \
+                               user/tcc/prog_include/sys/*.h)
+
+USER_BINS += $(TCC_BIN)
 INITRD_ARG := $(foreach f,$(DATA_FILES),$(notdir $(f))=$(f)) \
-              $(foreach n,$(PROG_NAMES),$(n).bin=$(BUILD)/user/$(n).bin)
+              $(foreach n,$(PROG_NAMES),$(n).bin=$(BUILD)/user/$(n).bin) \
+              tcc.bin=$(TCC_BIN)
 
 .PHONY: all kernel user initrd run run-text iso clean help
 
@@ -78,6 +101,58 @@ $(BUILD)/user/%.elf: $(BUILD)/user/%.o $(BUILD)/user/crt0.o $(BUILD)/user/libc.o
 	    $(BUILD)/user/crt0.o $< $(BUILD)/user/libc.o $(LIBGCC) -o $@
 
 $(BUILD)/user/%.bin: $(BUILD)/user/%.elf
+	$(OBJCOPY) -O binary $< $@
+
+# ---------------- TinyCC build rules ----------------
+$(TCC_BUILD)/c2str: third_party/tinycc/conftest.c
+	@mkdir -p $(dir $@)
+	$(HOSTCC) $< -DC2STR -o $@
+
+$(TCC_BUILD)/tccdefs_.h: $(TCC_BUILD)/c2str third_party/tinycc/include/tccdefs.h
+	$(TCC_BUILD)/c2str third_party/tinycc/include/tccdefs.h $@
+
+$(TCC_BUILD)/tcc_headers.c: tools/mk_tcc_headers.py $(TCC_PROG_HEADERS) user/tcc/builtin_headers.h
+	@mkdir -p $(dir $@)
+	$(PYTHON) tools/mk_tcc_headers.py $@ user/tcc/prog_include
+
+$(TCC_BUILD)/tcc_headers.o: $(TCC_BUILD)/tcc_headers.c user/tcc/builtin_headers.h
+	@mkdir -p $(dir $@)
+	$(CC) $(TCC_CFLAGS) $(TCC_INCS) -c $< -o $@
+
+$(TCC_BUILD)/%.o: third_party/tinycc/%.c $(TCC_BUILD)/tccdefs_.h user/tcc/config.h
+	@mkdir -p $(dir $@)
+	$(CC) $(TCC_CFLAGS) $(TCC_INCS) -DONE_SOURCE=0 -c $< -o $@
+
+$(TCC_BUILD)/libtcc1.o: third_party/tinycc/lib/libtcc1.c
+	@mkdir -p $(dir $@)
+	$(CC) $(TCC_CFLAGS) -c $< -o $@
+
+$(TCC_BUILD)/%.o: user/tcc/%.c $(TCC_BUILD)/tcc_headers.c
+	@mkdir -p $(dir $@)
+	$(CC) $(TCC_CFLAGS) $(TCC_INCS) -c $< -o $@
+
+$(TCC_BUILD)/tcc_setjmp.o: user/tcc/tcc_setjmp.S
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) $< -o $@
+
+$(TCC_BUILD)/alloca.o: third_party/tinycc/lib/alloca.S
+	@mkdir -p $(dir $@)
+	$(CC) $(TCC_CFLAGS) -c $< -o $@
+
+$(TCC_BUILD)/crt0.o: user/lib/crt0.s
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) $< -o $@
+
+$(TCC_EXE): $(TCC_BUILD)/crt0.o $(TCC_APP_OBJS) $(TCC_BUILD)/tcc_headers.o \
+            $(TCC_CORE_OBJS) $(TCC_BUILD)/libtcc1.o $(TCC_BUILD)/tcc_setjmp.o \
+            $(TCC_BUILD)/alloca.o user/user.ld
+	@mkdir -p $(dir $@)
+	$(LD) -m elf_i386 -T user/user.ld -nostdlib -z noexecstack --gc-sections \
+	    $(TCC_BUILD)/crt0.o $(TCC_APP_OBJS) $(TCC_BUILD)/tcc_headers.o \
+	    $(TCC_CORE_OBJS) $(TCC_BUILD)/libtcc1.o $(TCC_BUILD)/tcc_setjmp.o \
+	    $(TCC_BUILD)/alloca.o $(LIBGCC) -o $@
+
+$(TCC_BIN): $(TCC_EXE)
 	$(OBJCOPY) -O binary $< $@
 
 # ---------------- initrd ----------------

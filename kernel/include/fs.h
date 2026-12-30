@@ -23,8 +23,14 @@ const file_entry_t *ramfs_get(int idx);
 int ramfs_write(const char *name, const void *data, uint32_t size);
 int ramfs_remove(const char *name);
 
-/* Search ramfs first, then initrd. */
+/* Search ramfs first, then initrd.  fs_find_virtual() only looks at the
+ * embedded/ramfs files; fs_find()/fs_stat()/fs_read() also fall back to a
+ * mounted FAT volume. */
+const file_entry_t *fs_find_virtual(const char *name);
 const file_entry_t *fs_find(const char *name);
+int fs_is_initrd(const file_entry_t *f);
+int fs_stat(const char *name, uint32_t *size);
+int fs_read(const char *name, void *buf, uint32_t cap, uint32_t *out_size);
 int fs_list(char *buf, int bufsize); /* newline separated list */
 
 /* Load and execute an initrd program (flat i386 binary at 8 MiB). */

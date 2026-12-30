@@ -1,5 +1,6 @@
 #pragma once
 #include <stddef.h>
+#include "fat.h"
 
 typedef void (*sh_out_fn)(void *ctx, char c);
 
@@ -14,6 +15,7 @@ typedef struct shell_session {
     int hist_count;
     int hist_pos;
     char history[SHELL_HISTORY][SHELL_LINE_MAX];
+    char cwd[FAT_PATH_MAX];
     int running_program;
 } shell_session_t;
 

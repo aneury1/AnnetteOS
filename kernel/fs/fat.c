@@ -1,8 +1,9 @@
 /*
  * FAT12 / FAT16 / FAT32 filesystem with VFAT long-file-name support.
  *
- * The implementation is self-contained and sits on top of the polled ATA PIO
- * driver (kernel/drivers/ata.c).  It supports reading, writing, creating,
+ * The implementation is self-contained and sits on top of the generic block
+ * layer (legacy ATA PIO, AHCI SATA and xHCI USB mass storage).  It supports
+ * reading, writing, creating,
  * deleting and renaming files, subdirectories, long names, FAT32 FSInfo
  * hints, MBR primary/extended partitions and GPT partition tables.
  *
@@ -10,7 +11,7 @@
  * created by mkfs.vfat/dosfstools and every other common FAT tool).
  */
 #include "fat.h"
-#include "ata.h"
+#include "block.h"
 #include "kernel.h"
 #include "drivers.h"
 #include "string.h"
@@ -170,12 +171,12 @@ static fat_vol_t g_vol;
 static int vol_read_rel(uint32_t rel_lba, void *buf) {
     if (!g_vol.info.mounted) return -1;
     if (rel_lba >= g_vol.info.total_sectors) return -1;
-    return ata_read_sectors(g_vol.info.drive, g_vol.info.part_lba + rel_lba, 1, buf);
+    return block_read_sectors(g_vol.info.drive, g_vol.info.part_lba + rel_lba, 1, buf);
 }
 static int vol_write_rel(uint32_t rel_lba, const void *buf) {
     if (!g_vol.info.mounted) return -1;
     if (rel_lba >= g_vol.info.total_sectors) return -1;
-    return ata_write_sectors(g_vol.info.drive, g_vol.info.part_lba + rel_lba, 1, buf);
+    return block_write_sectors(g_vol.info.drive, g_vol.info.part_lba + rel_lba, 1, buf);
 }
 
 static int fat_load_sector(uint32_t sec) {
@@ -408,7 +409,7 @@ static int fat_finish_update(void) {
 int fat_sync(void) {
     if (!g_vol.info.mounted) return FAT_EIO;
     int r = fat_write_fsinfo();
-    if (ata_flush(g_vol.info.drive) != 0) return FAT_EIO;
+    if (block_flush(g_vol.info.drive) != 0) return FAT_EIO;
     return r;
 }
 
@@ -1548,6 +1549,16 @@ int fat_write_file(const char *path, const void *data, uint32_t size) {
     return FAT_OK;
 }
 
+static uint32_t dir_parent_cluster(const fat_dir_t *dir) {
+    if (dir->is_fixed) return 0;
+    /* In FAT32 the root directory's cluster number is stored as 0 in a
+     * child directory's ".." slot (FatFs/MS spec); fsck.fat rejects the
+     * actual root cluster here. */
+    if (g_vol.info.fat_type == 32 && dir->cluster == g_vol.root_cluster)
+        return 0;
+    return dir->cluster;
+}
+
 int fat_mkdir(const char *path) {
     if (!g_vol.info.mounted) return FAT_EIO;
     char norm[FAT_PATH_MAX];
@@ -1579,7 +1590,7 @@ int fat_mkdir(const char *path) {
     uint8_t dot11[11], dot211[11];
     memset(dot11, ' ', 11); dot11[0] = '.';
     memset(dot211, ' ', 11); dot211[0] = '.'; dot211[1] = '.';
-    uint32_t parent_cluster = pd.is_fixed ? 0 : pd.cluster;
+    uint32_t parent_cluster = dir_parent_cluster(&pd);
     fill_short_entry(sec, dot11, FAT_ATTR_DIRECTORY, dc, 0, time, date);
     fill_short_entry(sec + 32, dot211, FAT_ATTR_DIRECTORY, parent_cluster, 0, time, date);
     if (vol_write_rel(cluster_lba(dc), sec) != 0) {
@@ -1710,7 +1721,7 @@ int fat_rename(const char *old_path, const char *new_path) {
     if (r) return r;
 
     if (old_loc.ent.is_dir) {
-        uint32_t parent_cluster = npd.is_fixed ? 0 : npd.cluster;
+        uint32_t parent_cluster = dir_parent_cluster(&npd);
         r = update_dotdot(old_loc.ent.first_cluster, parent_cluster);
         if (r) return r;
     }
@@ -1772,10 +1783,10 @@ static void scan_volume_label(void) {
 }
 
 static int try_mount_volume(int drv, uint32_t part_lba, int has_partition) {
-    const ata_drive_t *ad = ata_get_drive(drv);
-    if (!ad || !ad->present || ad->is_atapi) return 0;
+    const block_drive_t *ad = block_get_drive(drv);
+    if (!ad || !ad->present) return 0;
     uint8_t b[512];
-    if (ata_read_sectors(drv, part_lba, 1, b) != 0) return 0;
+    if (block_read_sectors(drv, part_lba, 1, b) != 0) return 0;
     if (b[510] != 0x55 || b[511] != 0xAA) return 0;
     if (memcmp(b + 3, "EXFAT   ", 8) == 0) return 0;
     if (memcmp(b + 3, "NTFS    ", 8) == 0) return 0;
@@ -1886,7 +1897,7 @@ static int try_extended_partitions(int drv, uint32_t ext_base) {
     uint32_t ebr = ext_base;
     for (int step = 0; step < 16; step++) {
         uint8_t b[512];
-        if (ata_read_sectors(drv, ebr, 1, b) != 0) return 0;
+        if (block_read_sectors(drv, ebr, 1, b) != 0) return 0;
         if (b[510] != 0x55 || b[511] != 0xAA) return 0;
         uint8_t type0 = b[446 + 4];
         uint32_t start0 = rd32(b + 446 + 8);
@@ -1903,10 +1914,10 @@ static int try_extended_partitions(int drv, uint32_t ext_base) {
 }
 
 static int try_gpt(int drv) {
-    const ata_drive_t *ad = ata_get_drive(drv);
+    const block_drive_t *ad = block_get_drive(drv);
     if (!ad || ad->present == 0) return 0;
     uint8_t b[512];
-    if (ata_read_sectors(drv, 1, 1, b) != 0) return 0;
+    if (block_read_sectors(drv, 1, 1, b) != 0) return 0;
     if (memcmp(b, "EFI PART", 8) != 0) return 0;
     uint32_t hdr_size = rd32(b + 12);
     if (hdr_size < 92 || hdr_size > 512) return 0;
@@ -1923,13 +1934,13 @@ static int try_gpt(int drv) {
         uint32_t so = (uint32_t)(off % 512ull);
         uint8_t e[128];
         uint8_t s1[512], s2[512];
-        if (ata_read_sectors(drv, lba, 1, s1) != 0) continue;
+        if (block_read_sectors(drv, lba, 1, s1) != 0) continue;
         if (so + 128 <= 512) {
             memcpy(e, s1 + so, 128);
         } else {
             uint32_t take = 512 - so;
             memcpy(e, s1 + so, take);
-            if (ata_read_sectors(drv, lba + 1, 1, s2) != 0) continue;
+            if (block_read_sectors(drv, lba + 1, 1, s2) != 0) continue;
             memcpy(e + take, s2, 128 - take);
         }
         int nonzero = 0;
@@ -1951,7 +1962,7 @@ static int mount_disk(int drv) {
     if (try_mount_volume(drv, 0, 0)) return 1;
 
     uint8_t b[512];
-    if (ata_read_sectors(drv, 0, 1, b) != 0) return 0;
+    if (block_read_sectors(drv, 0, 1, b) != 0) return 0;
     if (b[510] != 0x55 || b[511] != 0xAA) return 0;
 
     int is_gpt = 0;
@@ -1977,11 +1988,11 @@ static int mount_disk(int drv) {
 
 int fat_init(void) {
     memset(&g_vol, 0, sizeof(g_vol));
-    ata_init();
+    block_init();
     int mounted = 0;
-    for (int drv = 0; drv < ATA_MAX_DRIVES && !mounted; drv++) {
-        const ata_drive_t *d = ata_get_drive(drv);
-        if (!d || !d->present || d->is_atapi) continue;
+    for (int drv = 0; drv < BLOCK_MAX_DRIVES && !mounted; drv++) {
+        const block_drive_t *d = block_get_drive(drv);
+        if (!d || !d->present) continue;
         if (mount_disk(drv)) mounted = 1;
     }
     if (!mounted) {
@@ -1989,7 +2000,7 @@ int fat_init(void) {
         return FAT_ENOENT;
     }
     const fat_info_t *fi = &g_vol.info;
-    kprintf("fat: mounted FAT%d \"%s\" on ata%d%s%u (%u clusters, %u free, %u B/cluster)\n",
+    kprintf("fat: mounted FAT%d \"%s\" on drive%d%s%u (%u clusters, %u free, %u B/cluster)\n",
             fi->fat_type, fi->label[0] ? fi->label : "NO NAME", fi->drive,
             fi->has_partition ? " part " : " lba ",
             fi->part_lba, fi->cluster_count, fi->free_clusters, fi->cluster_bytes);

@@ -1,11 +1,12 @@
 /*
  * Minimal polled ATA PIO driver (primary/secondary master/slave, LBA28).
  *
- * The kernel has no block layer or IRQ-driven storage stack yet, so this
- * driver talks to up to four PATA/IDE disks directly with PIO reads/writes.
- * IRQ14/IRQ15 stay masked and every command is completed by polling BSY/DRQ.
+ * Publishes up to four PATA/IDE disks to the generic block layer with PIO
+ * reads/writes.  IRQ14/IRQ15 stay masked and every command is completed by
+ * polling BSY/DRQ.  AHCI SATA and xHCI USB disks use their own drivers.
  */
 #include "ata.h"
+#include "block.h"
 #include "io.h"
 #include "kernel.h"
 #include "drivers.h"
@@ -32,12 +33,23 @@
 #define ATA_CMD_FLUSH      0xE7
 #define ATA_CMD_IDENTIFY   0xEC
 
+#define ATA_MAX_DRIVES 4
+
+typedef struct {
+    int present;
+    int is_atapi;
+    uint32_t sectors;
+    char model[41];
+} ata_drive_t;
+
 static const uint16_t g_io_base[2] = { 0x1F0, 0x170 };
 static const uint16_t g_io_ctrl[2] = { 0x3F6, 0x376 };
 
 static ata_drive_t g_drives[ATA_MAX_DRIVES];
-static int g_ata_count;
-static int g_ata_inited;
+
+static int ata_read_unit(int drv, uint32_t lba, uint32_t count, void *buf);
+static int ata_write_unit(int drv, uint32_t lba, uint32_t count, const void *buf);
+static int ata_flush_unit(int drv);
 
 static int timeout_elapsed(uint32_t start, uint32_t ms) {
     return (uint32_t)(timer_ms() - start) >= ms;
@@ -78,10 +90,6 @@ static int wait_drq(uint16_t base, uint32_t timeout_ms) {
     }
 }
 
-static uint16_t byte_swap16(uint16_t v) {
-    return (uint16_t)((v << 8) | (v >> 8));
-}
-
 static void identify_drive(int drv) {
     int ch = drv / 2;
     uint16_t base = g_io_base[ch];
@@ -120,9 +128,9 @@ static void identify_drive(int drv) {
     uint16_t id[256];
     for (int i = 0; i < 256; i++) id[i] = inw(base + ATA_REG_DATA);
 
-    /* Model string is words 27..46, big-endian bytes. */
+    /* Model string is words 27..46; QEMU/hardware returns high byte first. */
     for (int i = 0; i < 20; i++) {
-        uint16_t w = byte_swap16(id[27 + i]);
+        uint16_t w = id[27 + i];
         d->model[i * 2] = (char)(w >> 8);
         d->model[i * 2 + 1] = (char)(w & 0xFF);
     }
@@ -142,34 +150,6 @@ static void identify_drive(int drv) {
     d->present = 1;
     d->is_atapi = 0;
     d->sectors = lba28;
-    g_ata_count++;
-}
-
-int ata_init(void) {
-    if (g_ata_inited) return g_ata_count;
-    g_ata_inited = 1;
-    memset(g_drives, 0, sizeof(g_drives));
-    g_ata_count = 0;
-    for (int drv = 0; drv < ATA_MAX_DRIVES; drv++) {
-        identify_drive(drv);
-        ata_drive_t *d = &g_drives[drv];
-        if (d->present && !d->is_atapi) {
-            kprintf("ata%d: %s, %u sectors (%u MiB)\n", drv,
-                    d->model[0] ? d->model : "ATA disk",
-                    d->sectors, d->sectors / 2048u);
-        }
-    }
-    /* Keep legacy IDE IRQs masked; the driver polls status. */
-    pic_mask(14);
-    pic_mask(15);
-    return g_ata_count;
-}
-
-int ata_drive_count(void) { return g_ata_count; }
-
-const ata_drive_t *ata_get_drive(int drv) {
-    if (drv < 0 || drv >= ATA_MAX_DRIVES) return 0;
-    return &g_drives[drv];
 }
 
 static int ata_check_geometry(int drv, uint32_t lba, uint32_t count) {
@@ -234,7 +214,7 @@ static int ata_write_chunk(int drv, uint32_t lba, uint8_t count, const void *buf
     return 0;
 }
 
-int ata_read_sectors(int drv, uint32_t lba, uint32_t count, void *buf) {
+static int ata_read_unit(int drv, uint32_t lba, uint32_t count, void *buf) {
     if (ata_check_geometry(drv, lba, count) != 0) return -1;
     uint8_t *p = (uint8_t *)buf;
     while (count > 0) {
@@ -247,7 +227,7 @@ int ata_read_sectors(int drv, uint32_t lba, uint32_t count, void *buf) {
     return 0;
 }
 
-int ata_flush(int drv) {
+static int ata_flush_unit(int drv) {
     if (drv < 0 || drv >= ATA_MAX_DRIVES) return -1;
     const ata_drive_t *d = &g_drives[drv];
     if (!d->present || d->is_atapi) return -1;
@@ -262,7 +242,7 @@ int ata_flush(int drv) {
     return 0;
 }
 
-int ata_write_sectors(int drv, uint32_t lba, uint32_t count, const void *buf) {
+static int ata_write_unit(int drv, uint32_t lba, uint32_t count, const void *buf) {
     if (ata_check_geometry(drv, lba, count) != 0) return -1;
     const uint8_t *p = (const uint8_t *)buf;
     while (count > 0) {
@@ -272,5 +252,21 @@ int ata_write_sectors(int drv, uint32_t lba, uint32_t count, const void *buf) {
         p += chunk * 512u;
         count -= chunk;
     }
-    return ata_flush(drv);
+    return ata_flush_unit(drv);
+}
+
+void ata_probe(void) {
+    memset(g_drives, 0, sizeof(g_drives));
+    for (int drv = 0; drv < ATA_MAX_DRIVES; drv++) {
+        identify_drive(drv);
+        ata_drive_t *d = &g_drives[drv];
+        if (d->present && !d->is_atapi) {
+            block_register("ATA", d->model[0] ? d->model : "ATA disk",
+                           d->sectors, 0, ata_read_unit, ata_write_unit,
+                           ata_flush_unit, drv);
+        }
+    }
+    /* Keep legacy IDE IRQs masked; the driver polls status. */
+    pic_mask(14);
+    pic_mask(15);
 }

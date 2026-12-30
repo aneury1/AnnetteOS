@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Create a bootable raw disk image (GPT + BIOS boot partition + EFI System
-# Partition) with GRUB, the AnnetteOS kernel and grub.cfg.
+# Create a bootable raw disk image (GPT + BIOS boot partition + FAT32 EFI
+# System Partition) with GRUB, the AnnetteOS kernel and grub.cfg.  The FAT32
+# partition is also the writable FAT filesystem mounted by AnnetteOS, so the
+# same image works in QEMU, on a SATA/AHCI disk or on a USB stick.
 #
 # Usage: scripts/make_vm_disk.sh [options]
 #   -o, --output FILE   output image (default: build/annetteos.img)
-#   -s, --size SIZE     image size for parted, e.g. 160M or 256M (default: 160M)
+#   -s, --size SIZE     image size for parted, e.g. 160M or 512M (default: 160M)
 #       --no-efi        BIOS-only image (no EFI System Partition / x86_64-efi)
 #   -h, --help          show this help
 #
 # The script needs root for losetup/mount; when run as a normal user it
 # re-executes itself through sudo. The finished image is owned by that user.
-# Boot it with: scripts/run_vm.sh --image build/annetteos.img
+# Boot in QEMU: scripts/run_vm.sh --image build/annetteos.img
+# Write to USB: sudo scripts/install_usb.sh --fat /dev/sdX
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,7 +24,7 @@ SIZE="${DISK_SIZE:-160M}"
 NO_EFI=0
 CROSS_PREFIX="${CROSS:-}"
 
-usage() { sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 die() { printf 'make_vm_disk: %s\n' "$*" >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do

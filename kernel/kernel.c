@@ -13,6 +13,8 @@
 #include "video.h"
 #include "mm.h"
 #include "fs.h"
+#include "fat.h"
+#include "block.h"
 #include "net.h"
 #include "gui.h"
 #include "shell.h"
@@ -95,6 +97,9 @@ void kernel_main(uint32_t magic, uint32_t info) {
     initrd_init();
     kprintf("initrd: %d file(s) embedded\n", initrd_count());
 
+    block_init();
+    fat_init();
+
     net_init();
 
     shell_session_t sh;
@@ -120,6 +125,10 @@ void kernel_main(uint32_t magic, uint32_t info) {
     for (;;) {
         int k = keyboard_getchar();
         if (k >= 0) {
+            shell_feed(&sh, k);
+        }
+        /* Poll COM1 so headless serial sessions can type at the shell. */
+        while ((k = serial_read()) >= 0) {
             shell_feed(&sh, k);
         }
         if (g_request_gui) {
