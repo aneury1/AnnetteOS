@@ -2534,7 +2534,6 @@ static void layout_init(int width) {
     if (content_right < content_left + 48) content_right = content_left + 48;
     if (content_right > width - 2) content_right = width - 2;
     if (content_right < content_left + 32) content_right = content_left + 32;
-    { char dbg[128]; ksnprintf(dbg,sizeof(dbg),"[DBG layout_init width=%d left=%d right=%d]\n",width,content_left,content_right); serial_puts(dbg); }
     cur_x = content_left;
     cur_y = margin;
     html_ptr = body_buf;
@@ -2565,7 +2564,7 @@ static void layout_finish(int width, int margin) {
     if (scroll_y > max_scroll) scroll_y = max_scroll;
 }
 
-static void layout_html(int width) {
+static __attribute__((noipa)) void layout_html(int width) {
     layout_init(width);
     int margin = width >= 280 ? PAGE_MARGIN : 6;
     int i = 0;
@@ -2771,7 +2770,7 @@ static void layout_html(int width) {
     layout_finish(width, margin);
 }
 
-static void layout_plain(int width) {
+static __attribute__((noipa)) void layout_plain(int width) {
     layout_init(width);
     int margin = width >= 280 ? PAGE_MARGIN : 6;
     cur_style.pre = 1;
@@ -2798,7 +2797,6 @@ static void layout_plain(int width) {
 }
 
 static void layout_page(int width) {
-    { char dbg[128]; ksnprintf(dbg,sizeof(dbg),"\n[DBG layout_page width=%d view_w=%d view_h=%d]\n",width,view_w,view_h); serial_puts(dbg); }
     if (width < 80) width = 80;
     if (page_plain) layout_plain(width);
     else layout_html(width);
@@ -3274,7 +3272,6 @@ void browser_draw(int x, int y, int w, int h) {
     if (!browser_initialized) return;
     int new_vw = w - SCROLLBAR_W;
     int new_vh = h - TOOLBAR_H - STATUSBAR_H;
-    { char dbg[128]; ksnprintf(dbg,sizeof(dbg),"[DBG draw w=%d h=%d newvw=%d lw=%d]\n",w,h,new_vw,layout_width); serial_puts(dbg); }
     if (new_vw < 80) new_vw = 80;
     if (new_vh < 40) new_vh = 40;
     if (new_vw != view_w || new_vh != view_h) {

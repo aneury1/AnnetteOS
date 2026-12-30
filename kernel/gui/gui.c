@@ -1,7 +1,7 @@
 /*
  * AnnetteOS desktop GUI: framebuffer window manager with a software mouse
  * cursor, draggable windows, desktop icons, taskbar and built-in apps
- * (Terminal, System, Network, Video, Editor).
+ * (Terminal, System, Network, Video, Editor, Browser, Paint).
  */
 #include "gui.h"
 #include "video.h"
@@ -22,7 +22,7 @@
 #define TERM_ROWS  64
 #define EDIT_BUF_SIZE 8192
 
-enum { APP_TERMINAL = 0, APP_ABOUT, APP_NET, APP_VIDEO, APP_EDITOR, APP_BROWSER };
+enum { APP_TERMINAL = 0, APP_ABOUT, APP_NET, APP_VIDEO, APP_EDITOR, APP_BROWSER, APP_PAINT };
 
 typedef struct window window_t;
 struct window {
@@ -44,6 +44,8 @@ struct window {
     void (*draw)(window_t *);
     void (*on_key)(window_t *, int);
     void (*on_click)(window_t *, int mx, int my);
+    /* Mouse events for interactive canvases: 0=drag, 1=press, 2=release. */
+    void (*on_mouse)(window_t *, int mx, int my, int event);
 };
 
 #define CX(win) ((win)->x + 1)
@@ -56,6 +58,7 @@ static int order[MAX_WINDOWS];
 static int norder;
 static int focused = -1;
 static int dragging = -1;
+static int mouse_capture = -1;
 static int drag_off_x, drag_off_y;
 static int cursor_x, cursor_y;
 static volatile int dirty = 1;
@@ -82,6 +85,7 @@ static void open_net(void);
 static void open_video(void);
 static void open_editor(const char *name);
 static void open_browser(const char *url);
+static void open_paint(void);
 
 static void gui_key_irq(int key) {
     int next = (key_head + 1) % KEY_RING;
@@ -182,6 +186,7 @@ static void close_window(int idx) {
         norder--;
     }
     if (dragging == idx) dragging = -1;
+    if (mouse_capture == idx) mouse_capture = -1;
     if (focused == idx) focused = norder ? order[norder - 1] : -1;
     dirty = 1;
 }
@@ -688,6 +693,311 @@ static void open_browser(const char *url) {
     dirty = 1;
 }
 
+/* ---------------- Paint app ---------------- */
+#define PAINT_W 480
+#define PAINT_H 300
+#define PAINT_BYTES (PAINT_W * PAINT_H)
+#define PAINT_TOOLBAR_Y 6
+#define PAINT_TOOLBAR_H 22
+#define PAINT_PALETTE_Y 32
+#define PAINT_PALETTE_H 20
+#define PAINT_CANVAS_Y 58
+#define PAINT_FILE "paint.img"
+#define PAINT_FILE_SIZE (12 + (PAINT_BYTES + 1) / 2)
+
+enum { TOOL_BRUSH = 0, TOOL_ERASER, TOOL_LINE, TOOL_RECT };
+
+static const uint32_t paint_palette[16] = {
+    0xFFFFFF, 0x000000, 0xEF4444, 0xF97316,
+    0xFACC15, 0x22C55E, 0x06B6D4, 0x3B82F6,
+    0x8B5CF6, 0xEC4899, 0x78350F, 0x94A3B8,
+    0x1E293B, 0xFBCFE8, 0xBBF7D0, 0xBFDBFE,
+};
+
+static uint8_t paint_canvas[PAINT_BYTES];
+static uint8_t paint_backup[PAINT_BYTES];
+static int paint_inited;
+static int paint_tool = TOOL_BRUSH;
+static int paint_color = 1;
+static int paint_size = 1;
+static int paint_active;
+static int paint_start_x, paint_start_y;
+static int paint_last_x, paint_last_y;
+static int paint_pos_x = -1, paint_pos_y = -1;
+static char paint_status[48] = "New canvas";
+
+static void paint_put16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)(v >> 8);
+}
+static uint16_t paint_get16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+static int paint_abs(int v) { return v < 0 ? -v : v; }
+static int paint_canvas_x(window_t *win) {
+    int ox = (CW(win) - PAINT_W) / 2;
+    return ox > 0 ? ox : 0;
+}
+static int paint_palette_x(window_t *win) {
+    int ox = (CW(win) - (16 * 28 - 4)) / 2;
+    return ox > 0 ? ox : 0;
+}
+static int paint_thickness(void) {
+    if (paint_size <= 1) return 1;
+    if (paint_size == 2) return 2;
+    if (paint_size == 3) return 4;
+    return 6;
+}
+static const char *paint_tool_name(void) {
+    if (paint_tool == TOOL_ERASER) return "Eraser";
+    if (paint_tool == TOOL_LINE) return "Line";
+    if (paint_tool == TOOL_RECT) return "Rect";
+    return "Brush";
+}
+static void paint_set_status(const char *s) {
+    strncpy(paint_status, s, sizeof(paint_status) - 1);
+    paint_status[sizeof(paint_status) - 1] = 0;
+    dirty = 1;
+}
+
+static void paint_set_px(int x, int y, uint8_t idx) {
+    if (x < 0 || y < 0 || x >= PAINT_W || y >= PAINT_H) return;
+    paint_canvas[y * PAINT_W + x] = (uint8_t)(idx & 0x0F);
+}
+static void paint_stamp(int cx, int cy, uint8_t idx, int thick) {
+    int off = (thick - 1) / 2;
+    for (int y = cy - off; y < cy - off + thick; y++)
+        for (int x = cx - off; x < cx - off + thick; x++)
+            paint_set_px(x, y, idx);
+}
+static void paint_draw_line_shape(int x0, int y0, int x1, int y1, uint8_t idx, int thick) {
+    int dx = paint_abs(x1 - x0), dy = paint_abs(y1 - y0);
+    int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+    int err = dx - dy;
+    for (;;) {
+        paint_stamp(x0, y0, idx, thick);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx) { err += dx; y0 += sy; }
+    }
+}
+static void paint_draw_rect_shape(int x0, int y0, int x1, int y1, uint8_t idx, int thick) {
+    if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
+    if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
+    paint_draw_line_shape(x0, y0, x1, y0, idx, thick);
+    paint_draw_line_shape(x1, y0, x1, y1, idx, thick);
+    paint_draw_line_shape(x1, y1, x0, y1, idx, thick);
+    paint_draw_line_shape(x0, y1, x0, y0, idx, thick);
+}
+
+static void paint_do_save(void) {
+    uint8_t *buf = (uint8_t *)kmalloc(PAINT_FILE_SIZE);
+    if (!buf) { paint_set_status("Save failed: out of memory"); return; }
+    memset(buf, 0, PAINT_FILE_SIZE);
+    memcpy(buf, "ANTP", 4);
+    paint_put16(buf + 4, PAINT_W);
+    paint_put16(buf + 6, PAINT_H);
+    for (int i = 0; i < PAINT_BYTES; i += 2) {
+        uint8_t lo = (uint8_t)(paint_canvas[i] & 0x0F);
+        uint8_t hi = (i + 1 < PAINT_BYTES) ? (uint8_t)(paint_canvas[i + 1] & 0x0F) : 0;
+        buf[12 + i / 2] = (uint8_t)(lo | (hi << 4));
+    }
+    int rc = ramfs_write(PAINT_FILE, buf, PAINT_FILE_SIZE);
+    kfree(buf);
+    char msg[48];
+    if (rc == 0) ksnprintf(msg, sizeof(msg), "Saved %s", PAINT_FILE);
+    else ksnprintf(msg, sizeof(msg), "Save failed (%d)", rc);
+    paint_set_status(msg);
+}
+static int paint_load_file(void) {
+    const file_entry_t *f = fs_find(PAINT_FILE);
+    if (!f || f->size < PAINT_FILE_SIZE) return -1;
+    const uint8_t *d = f->data;
+    if (memcmp(d, "ANTP", 4) != 0) return -1;
+    if (paint_get16(d + 4) != PAINT_W || paint_get16(d + 6) != PAINT_H) return -1;
+    for (int i = 0; i < PAINT_BYTES; i += 2) {
+        uint8_t b = d[12 + i / 2];
+        paint_canvas[i] = (uint8_t)(b & 0x0F);
+        if (i + 1 < PAINT_BYTES) paint_canvas[i + 1] = (uint8_t)((b >> 4) & 0x0F);
+    }
+    return 0;
+}
+static void paint_ensure_init(void) {
+    if (paint_inited) return;
+    paint_inited = 1;
+    memset(paint_canvas, 0, PAINT_BYTES);
+    paint_tool = TOOL_BRUSH;
+    paint_color = 1;
+    paint_size = 1;
+    if (paint_load_file() == 0)
+        paint_set_status("Loaded paint.img");
+    else
+        paint_set_status("New canvas");
+}
+
+static void paint_tool_button(int x, int y, int w, const char *label, int active) {
+    draw_button(x, y, w, PAINT_TOOLBAR_H, label, 1);
+    if (active) fb_draw_rect(x, y, w, PAINT_TOOLBAR_H, 0xFACC15);
+}
+static void paint_draw(window_t *win) {
+    int x = CX(win), y = CY(win), w = CW(win), h = CH(win);
+    fb_fill_rect(x, y, w, h, 0x0F172A);
+
+    int tb = y + PAINT_TOOLBAR_Y;
+    paint_tool_button(x + 8,   tb, 54, "Brush",  paint_tool == TOOL_BRUSH);
+    paint_tool_button(x + 66,  tb, 58, "Eraser", paint_tool == TOOL_ERASER);
+    paint_tool_button(x + 128, tb, 44, "Line",   paint_tool == TOOL_LINE);
+    paint_tool_button(x + 176, tb, 44, "Rect",   paint_tool == TOOL_RECT);
+    char sbuf[16];
+    ksnprintf(sbuf, sizeof(sbuf), "Size %d", paint_size);
+    draw_button(x + 224, tb, 68, PAINT_TOOLBAR_H, sbuf, 1);
+    draw_button(x + 296, tb, 54, PAINT_TOOLBAR_H, "Clear", 1);
+    draw_button(x + 354, tb, 48, PAINT_TOOLBAR_H, "Save", 1);
+    draw_button(x + 406, tb, 48, PAINT_TOOLBAR_H, "Load", 1);
+
+    int px = x + paint_palette_x(win), py = y + PAINT_PALETTE_Y;
+    for (int i = 0; i < 16; i++) {
+        int sx = px + i * 28;
+        fb_fill_rect(sx, py, 24, PAINT_PALETTE_H, paint_palette[i]);
+        fb_draw_rect(sx, py, 24, PAINT_PALETTE_H, i == paint_color ? 0xFACC15 : 0x475569);
+        if (i == paint_color) fb_draw_rect(sx - 2, py - 2, 28, PAINT_PALETTE_H + 4, 0xFACC15);
+    }
+
+    int cx = x + paint_canvas_x(win), cy = y + PAINT_CANVAS_Y;
+    fb_draw_rect(cx - 2, cy - 2, PAINT_W + 4, PAINT_H + 4, 0x64748B);
+    for (int ry = 0; ry < PAINT_H; ry++) {
+        const uint8_t *row = &paint_canvas[ry * PAINT_W];
+        int rx = 0;
+        while (rx < PAINT_W) {
+            uint8_t idx = row[rx];
+            int run = 1;
+            while (rx + run < PAINT_W && row[rx + run] == idx) run++;
+            fb_fill_rect(cx + rx, cy + ry, run, 1, paint_palette[idx & 0x0F]);
+            rx += run;
+        }
+    }
+
+    int sy = y + h - 22;
+    fb_fill_rect(x, sy, w, 22, 0x1E293B);
+    char msg[192];
+    ksnprintf(msg, sizeof(msg), "%.12s | Size %d | Color #%06x | %s",
+              paint_tool_name(), paint_size, paint_palette[paint_color],
+              paint_status);
+    draw_text_clipped(x + 8, sy + 7, msg, (w - 16) / 8, 0x94A3B8, 0x1E293B);
+}
+
+static void paint_mouse(window_t *win, int mx, int my, int event) {
+    if (event == 1) { /* press */
+        int tb = PAINT_TOOLBAR_Y;
+        if (my >= tb && my < tb + PAINT_TOOLBAR_H) {
+            if (point_in(mx, my, 8, tb, 54, PAINT_TOOLBAR_H)) paint_tool = TOOL_BRUSH;
+            else if (point_in(mx, my, 66, tb, 58, PAINT_TOOLBAR_H)) paint_tool = TOOL_ERASER;
+            else if (point_in(mx, my, 128, tb, 44, PAINT_TOOLBAR_H)) paint_tool = TOOL_LINE;
+            else if (point_in(mx, my, 176, tb, 44, PAINT_TOOLBAR_H)) paint_tool = TOOL_RECT;
+            else if (point_in(mx, my, 224, tb, 68, PAINT_TOOLBAR_H)) {
+                paint_size = paint_size >= 4 ? 1 : paint_size + 1;
+            } else if (point_in(mx, my, 296, tb, 54, PAINT_TOOLBAR_H)) {
+                memset(paint_canvas, 0, PAINT_BYTES);
+                paint_active = 0;
+                paint_set_status("Cleared canvas");
+            } else if (point_in(mx, my, 354, tb, 48, PAINT_TOOLBAR_H)) {
+                paint_do_save();
+            } else if (point_in(mx, my, 406, tb, 48, PAINT_TOOLBAR_H)) {
+                if (paint_load_file() == 0) paint_set_status("Loaded paint.img");
+                else paint_set_status("Load failed (no paint.img)");
+            }
+            dirty = 1;
+            return;
+        }
+        int px = paint_palette_x(win);
+        if (my >= PAINT_PALETTE_Y && my < PAINT_PALETTE_Y + PAINT_PALETTE_H) {
+            for (int i = 0; i < 16; i++) {
+                if (point_in(mx, my, px + i * 28, PAINT_PALETTE_Y, 24, PAINT_PALETTE_H)) {
+                    paint_color = i;
+                    dirty = 1;
+                    return;
+                }
+            }
+        }
+        int cx = mx - paint_canvas_x(win);
+        int cy = my - PAINT_CANVAS_Y;
+        if (cx < 0 || cy < 0 || cx >= PAINT_W || cy >= PAINT_H) return;
+        uint8_t col = (paint_tool == TOOL_ERASER) ? 0 : (uint8_t)paint_color;
+        int th = paint_thickness();
+        paint_active = 1;
+        paint_start_x = paint_last_x = cx;
+        paint_start_y = paint_last_y = cy;
+        paint_pos_x = cx;
+        paint_pos_y = cy;
+        if (paint_tool == TOOL_LINE || paint_tool == TOOL_RECT) {
+            memcpy(paint_backup, paint_canvas, PAINT_BYTES);
+            if (paint_tool == TOOL_LINE) paint_draw_line_shape(cx, cy, cx, cy, col, th);
+            else paint_draw_rect_shape(cx, cy, cx, cy, col, th);
+        } else {
+            paint_stamp(cx, cy, col, th);
+        }
+        dirty = 1;
+        return;
+    }
+
+    if (!paint_active) return;
+    int cx = mx - paint_canvas_x(win);
+    int cy = my - PAINT_CANVAS_Y;
+    if (cx < 0) cx = 0;
+    if (cy < 0) cy = 0;
+    if (cx >= PAINT_W) cx = PAINT_W - 1;
+    if (cy >= PAINT_H) cy = PAINT_H - 1;
+    paint_pos_x = cx;
+    paint_pos_y = cy;
+    uint8_t col = (paint_tool == TOOL_ERASER) ? 0 : (uint8_t)paint_color;
+    int th = paint_thickness();
+
+    if (paint_tool == TOOL_LINE || paint_tool == TOOL_RECT) {
+        memcpy(paint_canvas, paint_backup, PAINT_BYTES);
+        if (paint_tool == TOOL_LINE)
+            paint_draw_line_shape(paint_start_x, paint_start_y, cx, cy, col, th);
+        else
+            paint_draw_rect_shape(paint_start_x, paint_start_y, cx, cy, col, th);
+    } else if (event == 0) { /* drag */
+        paint_draw_line_shape(paint_last_x, paint_last_y, cx, cy, col, th);
+        paint_last_x = cx;
+        paint_last_y = cy;
+    }
+    if (event == 2) paint_active = 0;
+    dirty = 1;
+}
+
+static void paint_key(window_t *win, int key) {
+    (void)win;
+    if (key == 19) { /* Ctrl+S */
+        paint_do_save();
+        return;
+    }
+    if (key == 'b' || key == 'B') paint_tool = TOOL_BRUSH;
+    else if (key == 'e' || key == 'E') paint_tool = TOOL_ERASER;
+    else if (key == 'l' || key == 'L') paint_tool = TOOL_LINE;
+    else if (key == 'r' || key == 'R') paint_tool = TOOL_RECT;
+    else if (key == '[') { if (paint_size > 1) paint_size--; }
+    else if (key == ']') { if (paint_size < 4) paint_size++; }
+    else return;
+    dirty = 1;
+}
+
+static void open_paint(void) {
+    int ex = find_app(APP_PAINT);
+    if (ex >= 0) { focus_window(ex); return; }
+    paint_ensure_init();
+    window_t *win = alloc_window(APP_PAINT, "Paint", 540, 430);
+    if (!win) return;
+    paint_active = 0;
+    win->draw = paint_draw;
+    win->on_key = paint_key;
+    win->on_click = 0;
+    win->on_mouse = paint_mouse;
+    dirty = 1;
+}
+
 /* ---------------- app dispatcher & shell hooks ---------------- */
 static void open_app(int app) {
     switch (app) {
@@ -702,6 +1012,7 @@ static void open_app(int app) {
         break;
     }
     case APP_BROWSER: open_browser(""); break;
+    case APP_PAINT: open_paint(); break;
     default: break;
     }
 }
@@ -714,6 +1025,7 @@ void gui_shell_open_app(const char *app) {
     else if (!strcmp(app, "video") || !strcmp(app, "display")) open_app(APP_VIDEO);
     else if (!strcmp(app, "editor") || !strcmp(app, "edit")) open_editor("untitled.txt");
     else if (!strcmp(app, "browser") || !strcmp(app, "web")) open_browser("");
+    else if (!strcmp(app, "paint") || !strcmp(app, "draw")) open_paint();
 }
 
 void gui_shell_open_browser(const char *url) {
@@ -745,12 +1057,13 @@ static const icon_def_t desktop_icons[] = {
     { APP_VIDEO,    "Video",    0x7C3AED, 'V' },
     { APP_EDITOR,   "Editor",   0xDB2777, 'E' },
     { APP_BROWSER,  "Browser",  0x0EA5E9, 'W' },
+    { APP_PAINT,    "Paint",    0xEA580C, 'P' },
 };
 #define N_ICONS ((int)ARRAY_LEN(desktop_icons))
 
 static void icon_rect(int i, int *x, int *y, int *w, int *h) {
     *x = 12;
-    *y = 16 + i * 80;
+    *y = 16 + i * 74;
     *w = 88;
     *h = 72;
 }
@@ -911,8 +1224,14 @@ static void handle_press(void) {
             drag_off_y = cursor_y - win->y;
             return;
         }
+        int cmx = cursor_x - CX(win), cmy = cursor_y - CY(win);
         if (win->on_click)
-            win->on_click(win, cursor_x - CX(win), cursor_y - CY(win));
+            win->on_click(win, cmx, cmy);
+        if (win->on_mouse) {
+            mouse_capture = wi;
+            win->on_mouse(win, cmx, cmy, 1);
+            dirty = 1;
+        }
         return;
     }
     for (int i = 0; i < N_ICONS; i++) {
@@ -959,6 +1278,25 @@ static void process_mouse(void) {
         dirty = 1;
     } else if (dragging >= 0 && !left) {
         dragging = -1;
+    }
+    if (mouse_capture >= 0 && dragging < 0) {
+        window_t *win = &windows[mouse_capture];
+        if (!win->used || !win->on_mouse) {
+            mouse_capture = -1;
+        } else {
+            int cmx = cursor_x - CX(win), cmy = cursor_y - CY(win);
+            int shifted = (dx || dy);
+            if (!left) {
+                if (!pressed) {
+                    win->on_mouse(win, cmx, cmy, 2);
+                    mouse_capture = -1;
+                    dirty = 1;
+                }
+            } else if (shifted) {
+                win->on_mouse(win, cmx, cmy, 0);
+                dirty = 1;
+            }
+        }
     }
     if (pressed) handle_press();
 }
@@ -1010,6 +1348,7 @@ void gui_run(void) {
     norder = 0;
     focused = -1;
     dragging = -1;
+    mouse_capture = -1;
     taskbar_n = 0;
     key_head = key_tail = 0;
     m_acc_dx = m_acc_dy = m_buttons = 0;

@@ -26,8 +26,10 @@ format and system calls.
 - **Input**: PS/2 keyboard (shift, caps lock, Ctrl+A..Z control codes, arrows,
   Home/End/PgUp/PgDn/Delete, F1..F4, ESC, backspace) and a PS/2 mouse.
 - **GUI**: desktop with icons, taskbar, clock, draggable/focusable/closable
-  windows, software cursor, Terminal, System Information, Network and Video
-  apps, and an editor that saves files to an in-memory filesystem (ramfs).
+  windows, software cursor, Terminal, System Information, Network, Video,
+  Browser and Paint apps, plus an editor that saves files to an in-memory
+  filesystem (ramfs). Paint supports freehand brush, eraser, line, rectangle,
+  16 colors, four brush sizes, and saving/loading the canvas in ramfs.
 - **Shell**: works both in the GUI terminal and in the text console (VGA text
   or framebuffer console).
 - **Networking**: polling RTL8139 driver with ARP, IPv4, ICMP ping, UDP, DHCP,
@@ -177,7 +179,7 @@ Shell commands (`help` lists them):
 | `curl [options] <url>` | HTTP client example (`run curl` and `curl` are equivalent) |
 | `browser [opts] [url]` | Tiny text web browser (`browser <url>` and `web` also work) |
 | `edit [file]` | Open the GUI editor (Ctrl+S saves to ramfs) |
-| `open <app>` | Open GUI app: `terminal`, `about`, `net`, `video`, `editor` |
+| `open <app>` | Open GUI app: `terminal`, `about`, `net`, `video`, `editor`, `browser`, `paint` |
 | `gui`, `startx`, `desktop` | Start the desktop (switches to graphics if possible) |
 | `video [list]`, `video set <WxH>` | Show/change graphics mode |
 | `net` | Show network configuration |
@@ -193,15 +195,18 @@ Shell commands (`help` lists them):
 
 GUI notes:
 
-- Double-click / click desktop icons to open apps (Terminal, System, Network,
-  Video, Editor). Drag windows by their title bar; click the red button or
+- Click desktop icons to open apps (Terminal, System, Network, Video, Editor,
+  Browser, Paint). Drag windows by their title bar; click the red button or
   taskbar buttons to close/focus.
 - Shortcuts: **F1** System Information, **F2** Network, **F3** Video,
   **F4** Editor. In the shell/terminal, F1..F4 are forwarded to programs
   (for example `keytest` prints them); while on the desktop with no window
   focused they open the apps.
 - In the editor `Ctrl+S` writes the current buffer to ramfs (visible in `ls`
-  and `cat`).
+  and `cat`). In Paint, click a palette swatch and drag on the canvas to draw;
+  use the Brush/Eraser/Line/Rect tools, cycle brush sizes, and click Save
+  (or press `Ctrl+S`) to store the canvas as `paint.img` in ramfs. `b`, `e`,
+  `l`, `r`, `[` and `]` also select tools/sizes while Paint is focused.
 
 ## Bootable ISO, VM disk and real hardware
 

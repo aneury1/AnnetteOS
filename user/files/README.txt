@@ -7,8 +7,8 @@ includes:
   - PS/2 keyboard + mouse drivers (shift, caps lock, arrows, Ctrl combos)
   - Framebuffer drawing with GRUB framebuffer, Bochs VBE mode switching
     (800x600, 1024x768, 1280x720, 1280x800) and VGA text fallback
-  - A desktop GUI with draggable windows, terminal, system info, network
-    and video settings apps, and a simple text editor
+  - A desktop GUI with draggable windows, terminal, system info, network,
+    video settings, text editor, HTTP browser and a drawing/Paint app
   - A polling RTL8139 network stack: ARP, IPv4, ICMP ping, UDP, DHCP, DNS
     and a blocking TCP client
   - A userland SDK: flat i386 binaries loaded at 0x00800000 and run in ring 0
@@ -35,6 +35,9 @@ Shell highlights
                          b/f/r/u/l/h/q; browser <url> also works)
   edit notes.txt         open the GUI editor (Ctrl+S saves to ramfs)
   open net               open the Network app in the GUI
+  open paint             open the Paint drawing app (Ctrl+S saves paint.img)
 
 Try editing and saving a file from the desktop Editor, then `ls` and
-`cat notes.txt` from a Terminal window to see ramfs contents.
+`cat notes.txt` from a Terminal window to see ramfs contents. Paint can draw
+with brush, eraser, line and rectangle tools, 16 colors and four brush sizes;
+Save/Load store the canvas in ramfs as paint.img.

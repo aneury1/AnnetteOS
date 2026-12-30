@@ -128,7 +128,7 @@ static void cmd_help(shell_session_t *sh) {
         "  run <prog> [args]                      run a userland program\n"
         "  curl [options] <http://host/path>      HTTP client example (run curl --help)\n"
         "  browser [opts] [http://host/path]      tiny text web browser (run browser --help)\n"
-        "  edit [file], open <app> [url]          GUI editor / apps (terminal, about, net, video, browser)\n"
+        "  edit [file], open <app> [url]          GUI editor / apps (terminal, about, net, video, editor, browser, paint)\n"
         "  gui, video [list], video set <WxH>     switch graphics modes (Bochs VBE / GRUB fb)\n"
         "  sysinfo, mem, date, uptime, lspci      system information\n"
         "  net [dhcp|static ...|ping <host>|dns <name>|arp <ip>|send <ip> <port> <text>]\n"
@@ -454,7 +454,7 @@ void shell_run_line(shell_session_t *sh, const char *line) {
         sh_printf(sh, "edit: opening %s in editor (Ctrl+S saves to ramfs)\n", g_editor_open_name);
     }
     else if (!strcmp(cmd, "open") || !strcmp(cmd, "app")) {
-        if (argc < 2) { sh_puts(sh, "usage: open <terminal|about|net|video|editor|browser> [url]\n"); return; }
+        if (argc < 2) { sh_puts(sh, "usage: open <terminal|about|net|video|editor|browser|paint> [url]\n"); return; }
         if (!vinfo.graphics) { sh_puts(sh, "open: requires the GUI (run 'gui' first)\n"); return; }
         if (!strcmp(argv[1], "browser") || !strcmp(argv[1], "web")) {
             const char *url = "";
