@@ -23,7 +23,8 @@
 #define TERM_ROWS  64
 #define EDIT_BUF_SIZE 8192
 
-enum { APP_TERMINAL = 0, APP_ABOUT, APP_NET, APP_VIDEO, APP_EDITOR, APP_BROWSER, APP_PAINT, APP_FILES, APP_SDL };
+enum { APP_TERMINAL = 0, APP_ABOUT, APP_NET, APP_VIDEO, APP_EDITOR, APP_BROWSER,
+       APP_PAINT, APP_FILES, APP_BATTLE, APP_SNAKE, APP_TETRIS, APP_SDL };
 
 typedef struct window window_t;
 struct window {
@@ -368,6 +369,7 @@ static void open_terminal(void) {
     shell_init(&win->sh, term_out_cb, win);
     sh_printf(&win->sh, "%s %s Terminal\n", OS_NAME, OS_VERSION);
     sh_printf(&win->sh, "Type 'help' for commands. 'ls' lists programs, 'run hello' runs one.\n");
+    sh_printf(&win->sh, "Games: type 'battle', 'snake' or 'tetris' (or click the desktop icons).\n");
     sh_printf(&win->sh, "Try 'net', 'video list', 'sysinfo', 'edit notes.txt', F1..F4 shortcuts.\n\n");
     shell_print_prompt(&win->sh);
     dirty = 1;
@@ -1640,6 +1642,24 @@ static void open_files(void) {
 }
 
 /* ---------------- app dispatcher & shell hooks ---------------- */
+static void game_out_cb(void *ctx, char c) {
+    (void)ctx;
+    serial_putc(c);
+}
+
+static void launch_game(const char *prog) {
+    if (sdl_win >= 0) return;
+    int code = 0;
+    int rc = program_run(prog, "", game_out_cb, 0, &code);
+    if (rc != 0) {
+        open_terminal();
+        int ti = find_app(APP_TERMINAL);
+        if (ti >= 0)
+            sh_printf(&windows[ti].sh, "game: %s not found (error %d)\n", prog, rc);
+    }
+    dirty = 1;
+}
+
 static void open_app(int app) {
     switch (app) {
     case APP_TERMINAL: open_terminal(); break;
@@ -1655,6 +1675,9 @@ static void open_app(int app) {
     case APP_BROWSER: open_browser(""); break;
     case APP_PAINT: open_paint(); break;
     case APP_FILES: open_files(); break;
+    case APP_BATTLE: launch_game("battle.bin"); break;
+    case APP_SNAKE: launch_game("snake.bin"); break;
+    case APP_TETRIS: launch_game("tetris.bin"); break;
     default: break;
     }
 }
@@ -1670,6 +1693,9 @@ void gui_shell_open_app(const char *app) {
     else if (!strcmp(app, "paint") || !strcmp(app, "draw")) open_paint();
     else if (!strcmp(app, "files") || !strcmp(app, "filemanager") ||
              !strcmp(app, "file-manager") || !strcmp(app, "fm")) open_files();
+    else if (!strcmp(app, "battle") || !strcmp(app, "battlecity")) launch_game("battle.bin");
+    else if (!strcmp(app, "snake")) launch_game("snake.bin");
+    else if (!strcmp(app, "tetris")) launch_game("tetris.bin");
 }
 
 void gui_shell_open_browser(const char *url) {
@@ -1879,6 +1905,9 @@ static const icon_def_t desktop_icons[] = {
     { APP_BROWSER,  "Browser",  0x0EA5E9, 'W' },
     { APP_PAINT,    "Paint",    0xEA580C, 'P' },
     { APP_FILES,    "Files",    0x0891B2, 'F' },
+    { APP_BATTLE,   "Battle",   0xDC2626, 'B' },
+    { APP_SNAKE,    "Snake",    0x65A30D, 'S' },
+    { APP_TETRIS,   "Tetris",   0x9333EA, 'T' },
 };
 #define N_ICONS ((int)ARRAY_LEN(desktop_icons))
 

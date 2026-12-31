@@ -133,11 +133,12 @@ static void cmd_help(shell_session_t *sh) {
         "  write <file> [text], touch <file>, mv <src> <dst>\n"
         "  fat [info|sync]                        FAT filesystem status/flush\n"
         "  run <prog> [args]                      run a flat .bin or ELF program\n"
+        "  battle, snake, tetris, run <game>      play built-in SDL arcade games\n"
         "  tcc [opts] <file.c> | -e '<C code>'    compile and run C in memory (cc alias)\n"
         "  tcc [opts] -o <out.elf> <file.c>       write a standalone static ELF\n"
         "  curl [options] <http://host/path>      HTTP client example (run curl --help)\n"
         "  browser [opts] [http://host/path]      tiny text web browser (run browser --help)\n"
-        "  edit [file], open <app> [url]          GUI editor / apps (terminal, about, net, video, editor, browser, paint, files)\n"
+        "  edit [file], open <app> [url]          GUI editor / apps (terminal, about, net, video, editor, browser, paint, files, battle, snake, tetris)\n"
         "  gui, video [list], video set <WxH>     switch graphics modes (Bochs VBE / GRUB fb)\n"
         "  sysinfo, mem, date, uptime, lspci      system information\n"
         "  net [dhcp|static ...|ping <host>|dns <name>|arp <ip>|send <ip> <port> <text>]\n"
@@ -774,6 +775,9 @@ void shell_run_line(shell_session_t *sh, const char *line) {
     else if (!strcmp(cmd, "tcc") || !strcmp(cmd, "cc")) {
         const char *args = (argc >= 2) ? line_tail_after(line, 1) : "";
         cmd_run(sh, "tcc", args);
+    }
+    else if (!strcmp(cmd, "battle") || !strcmp(cmd, "snake") || !strcmp(cmd, "tetris")) {
+        cmd_run(sh, cmd, "");
     }
     else if (!strcmp(cmd, "curl")) {
         const char *args = (argc >= 2) ? line_tail_after(line, 1) : "";

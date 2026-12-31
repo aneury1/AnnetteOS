@@ -31,8 +31,9 @@ format and system calls.
   Home/End/PgUp/PgDn/Delete, F1..F4, ESC, backspace) and a PS/2 mouse.
 - **GUI**: desktop with icons, taskbar, clock, draggable/focusable/closable
   windows, software cursor, Terminal, System Information, Network, Video,
-  Browser, Paint and File Manager apps, plus an editor that saves files to
-  an in-memory filesystem (ramfs) or back to FAT. The File Manager browses the
+  Browser, Paint, File Manager and three SDL games (Battle, Snake, Tetris),
+  plus an editor that saves files to an in-memory filesystem (ramfs) or back
+  to FAT. The File Manager browses the
   mounted FAT disk, creates/renames/deletes files and folders, and opens files
   in the editor. Paint supports freehand brush, eraser, line, rectangle,
   16 colors, four brush sizes, and saving/loading the canvas in ramfs.
@@ -46,9 +47,10 @@ format and system calls.
   into an embedded initrd, executed in ring 0 through `int 0x80` system calls.
   Includes `crt0`, a freestanding libc with headers for stdio/stdlib/string/
   ctype/unistd/fcntl/dirent/sys/stat/time/math/errno/assert (stdio streams,
-  formatted I/O, malloc, qsort, file/directory access, network wrappers),
-  and example programs (`hello`, `calc`, `sysinfo`, `keytest`, a `curl`-style
-  HTTP client, and a tiny text-mode web browser).
+  formatted I/O, malloc, qsort, file/directory access, network wrappers), an
+  SDL2-compatible software graphics/event SDK (`<SDL2/SDL.h>`), and example
+  programs (`hello`, `calc`, `sysinfo`, `keytest`, a `curl`-style HTTP client,
+  a tiny text-mode web browser, and the SDL games Battle, Snake and Tetris).
 - **In-OS C compiler**: bundled TinyCC 0.9.28rc runs as a userland program
   (`tcc`, also available as `cc`). It compiles C source from the initrd, ramfs
   or a FAT disk in memory and runs it immediately, or emits a standalone static
@@ -102,7 +104,7 @@ kernel/
                            ahci, usbmsc, block (ATA/AHCI/USB block devices)
   fs/initrd.c              Initrd reader + ramfs + directory-aware VFS (FAT overlay)
   fs/fat.c                 FAT12/FAT16/FAT32 read/write filesystem + VFAT LFN
-  gui/gui.c                Desktop, windows, apps, editor, Paint, Files, event loop
+  gui/gui.c                Desktop, windows, apps, games, editor, Paint, Files, event loop
   gui/browser.c            GUI HTML/CSS browser (rendered in a window)
   lib/                     string.c, fmt.c, font8x8.c
   mm/heap.c                Simple free-list heap (up to 0x007F0000)
@@ -116,7 +118,10 @@ user/
   lib/libc.c               Freestanding libc (stdio, malloc, files, dirent, math)
   lib/tcc_crt0.s, tcc_crt.c Startup glue for standalone TinyCC-generated ELF
   user.ld                  User program linker script (base 0x00800000)
-  programs/                hello.c, calc.c, sysinfo.c, keytest.c, curl.c, browser.c
+  include/annette_game.h   Shared 5x7 bitmap text/rectangle helpers for SDL games
+  programs/                hello.c, calc.c, sysinfo.c, keytest.c, curl.c, browser.c,
+                           battle.c, snake.c, tetris.c
+  sdl/sdl.c                SDL2-compatible software rendering/window/event SDK
   tcc/                     In-OS TinyCC port: driver, freestanding libc/OS shims,
                            runtime symbol table, embedded virtual headers
   files/                   Data files packed into the initrd (README.txt, hello.c)
@@ -145,7 +150,7 @@ make clean
 Outputs:
 
 - `build/annette.elf` - kernel with the initrd embedded
-- `build/initrd.img` - initrd archive (10 files, ~629 KB, including `tcc.bin` and `annette_rt.o`)
+- `build/initrd.img` - initrd archive (13 files, ~859 KB, including `tcc.bin`, the SDL games and `annette_rt.o`)
 - `build/user/*.bin` - flat userland binaries
 - `build/user/annette_rt.o` - relocatable runtime linked into TinyCC ELF output
 - `build/tcc/tcc.bin` - in-OS TinyCC compiler binary (~263 KB)
@@ -220,11 +225,12 @@ Shell commands (`help` lists them):
 | `mv <src> <dst>` | Rename/move a file or directory (ramfs or FAT) |
 | `fat [info\|sync]` | Show FAT volume details or flush cached metadata |
 | `run <prog> [args]` | Run a flat `.bin` or static ELF program (`run calc 12 + 30 * 2`) |
+| `battle`, `snake`, `tetris` | Play the built-in SDL arcade games (same as `run battle`, etc.) |
 | `tcc [opts] <file.c>`, `tcc -e '<C>'` | Compile and run C in memory; add `-o out.elf` to write an executable |
 | `curl [options] <url>` | HTTP client example (`run curl` and `curl` are equivalent) |
 | `browser [opts] [url]` | Tiny text web browser (`browser <url>` and `web` also work) |
 | `edit [file]` | Open the GUI editor (Ctrl+S saves to ramfs) |
-| `open <app>` | Open GUI app: `terminal`, `about`, `net`, `video`, `editor`, `browser`, `paint`, `files` |
+| `open <app>` | Open GUI app: `terminal`, `about`, `net`, `video`, `editor`, `browser`, `paint`, `files`, `battle`, `snake`, `tetris` |
 | `gui`, `startx`, `desktop` | Start the desktop (switches to graphics if possible) |
 | `video [list]`, `video set <WxH>` | Show/change graphics mode |
 | `net` | Show network configuration |
@@ -296,11 +302,41 @@ flags (`-mno-sse -mno-mmx`), generate `build/tcc/tccdefs_.h` with the host
 `c2str` helper and `build/tcc/tcc_headers.c` with `tools/mk_tcc_headers.py`,
 then link `build/tcc/tcc.elf` into `build/tcc/tcc.bin`.
 
+### Built-in games
+
+Three playable SDL games are built from `user/programs/*.c` and included in
+the initrd. They use the same SDL2-compatible software SDK as any other
+userland program, and can be launched from the desktop icons, from the GUI
+terminal, or from the text console with `battle`, `snake`, `tetris`, or
+`run <name>`.
+
+- **Battle** (`battle.c`) - a Battle City-style tank game: defend the eagle
+  from waves of enemy tanks on a 13x13 tile field. Bricks are destroyed by
+  shots, steel blocks them, water blocks tanks, and the player has three
+  lives across increasing stages. Controls: arrow keys or WASD move, Space
+  fires, P pauses, R restarts, Esc/Q quits.
+- **Snake** (`snake.c`) - eat apples to grow while avoiding the walls and
+  your own tail; speed increases as the snake grows. Controls: arrows or WASD
+  turn, P pauses, R restarts, Esc/Q quits; Enter or R restarts after game over.
+- **Tetris** (`tetris.c`) - 10x20 falling-block puzzle with all seven
+  tetrominoes, wall kicks, ghost piece, next-piece preview, scoring, levels
+  and soft/hard drop. Controls: arrows or A/D move, Down/S soft drop, Up/W/X
+  rotate clockwise, Z rotates counter-clockwise, Space hard drops, P pauses,
+  R restarts, Esc/Q quits.
+
+The SDL SDK (`user/include/SDL2/SDL.h`, `user/sdl/sdl.c`) provides a software
+window surface, ARGB8888 drawing primitives and textures, and keyboard/mouse/
+quit events. One SDL window is supported at a time; there is no audio. In
+the desktop, a game runs in its own draggable window; on the text console it
+uses a virtual window while still accepting PS/2 keyboard input. The games
+also include `user/include/annette_game.h`, a tiny shared 5x7 bitmap font and
+clipped rectangle helper.
+
 GUI notes:
 
 - Click desktop icons to open apps (Terminal, System, Network, Video, Editor,
-  Browser, Paint, Files). Drag windows by their title bar; click the red
-  button or taskbar buttons to close/focus.
+  Browser, Paint, Files, Battle, Snake, Tetris). Drag windows by their title
+  bar; click the red button or taskbar buttons to close/focus.
 - **Files** (File Manager) lists the mounted FAT volume. Double-click or press
   Enter to enter a folder or open a file in the Editor; **N** creates a folder,
   **R** renames, **Delete** removes, **Backspace** goes up. The toolbar has
@@ -523,7 +559,10 @@ int main(const char *args) {
 provides inline syscall wrappers and `strlen`, `strcmp`, `strncmp`, `strchr`,
 `strstr`, `strcpy`, `strncpy`, `memcpy`, `memset`, `atoi`, `putchar`, `puts`,
 `printf` (`%s %c %d %u %x %X %p %%`, width/zero-padding), `getchar`,
-`readline` and `format_ip`.
+`readline` and `format_ip`. Native graphics programs can also use the
+SDL2-compatible software SDK in `user/include/SDL2/SDL.h` and `user/sdl/sdl.c`
+(windows, surfaces, primitives, textures and keyboard/mouse events); see
+`battle.c`, `snake.c` and `tetris.c` for complete examples.
 
 ### Example: `curl` HTTP client
 

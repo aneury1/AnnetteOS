@@ -8,12 +8,13 @@ includes:
   - Framebuffer drawing with GRUB framebuffer, Bochs VBE mode switching
     (800x600, 1024x768, 1280x720, 1280x800) and VGA text fallback
   - A desktop GUI with draggable windows, terminal, system info, network,
-    video settings, text editor, HTTP browser, a drawing/Paint app and a
-    FAT File Manager
+    video settings, text editor, HTTP browser, a drawing/Paint app, a FAT
+    File Manager and three SDL games (Battle, Snake, Tetris)
   - A polling RTL8139 network stack: ARP, IPv4, ICMP ping, UDP, DHCP, DNS
     and a blocking TCP client
   - A userland SDK: flat i386 binaries loaded at 0x00800000 and run in ring 0
     through int 0x80 system calls (hello, calc, sysinfo, keytest, curl, browser)
+    with an SDL2-compatible software graphics/event API
   - An in-OS TinyCC compiler (tcc/cc): compile and run C from the shell in
     memory or emit standalone ELF executables (-o prog.elf), with embedded
     standard headers, libc and the AnnetteOS annette.h API
@@ -35,6 +36,11 @@ Shell highlights
   run sysinfo            show system info via SYS_GETINFO
   run calc 12 + 30 * 2   calculate an expression
   run calc               interactive calculator (readline)
+  battle                 play Battle City-style tank game (arrows/WASD,
+                         Space fire, P pause, R restart, Esc quit)
+  snake                  play Snake (arrows/WASD turn, P pause, R restart)
+  tetris                 play Tetris (arrows move, Up/X/Z rotate, Space drop)
+                         same as run battle / run snake / run tetris
   tcc hello.c [args]     compile and run hello.c from the initrd (cc alias)
   tcc -e 'int main(void){return 7;}'
                          compile and run an inline C source string
@@ -62,6 +68,8 @@ Shell highlights
   open paint             open the Paint drawing app (Ctrl+S saves paint.img)
   open files             open the FAT File Manager (browse, new folder,
                          rename, delete, open files in the editor)
+  open battle/snake/tetris
+                         or click the Battle, Snake, Tetris desktop icons
 
 Real hardware
 -------------
