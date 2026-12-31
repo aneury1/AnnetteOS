@@ -23,7 +23,7 @@
 #define TERM_ROWS  64
 #define EDIT_BUF_SIZE 8192
 
-enum { APP_TERMINAL = 0, APP_ABOUT, APP_NET, APP_VIDEO, APP_EDITOR, APP_BROWSER, APP_PAINT, APP_FILES };
+enum { APP_TERMINAL = 0, APP_ABOUT, APP_NET, APP_VIDEO, APP_EDITOR, APP_BROWSER, APP_PAINT, APP_FILES, APP_SDL };
 
 typedef struct window window_t;
 struct window {
@@ -49,6 +49,9 @@ struct window {
     void (*on_click)(window_t *, int mx, int my);
     /* Mouse events for interactive canvases: 0=drag, 1=press, 2=release. */
     void (*on_mouse)(window_t *, int mx, int my, int event);
+    /* Program-controlled SDL window backing store. */
+    uint32_t *sdl_pixels;
+    int sdl_w, sdl_h;
 };
 
 #define CX(win) ((win)->x + 1)
@@ -71,9 +74,18 @@ volatile int g_gui_active;
 #define KEY_RING 64
 static volatile int key_ring[KEY_RING];
 static volatile int key_head, key_tail;
+static volatile int key_up_ring[KEY_RING];
+static volatile int key_up_head, key_up_tail;
 static volatile int m_acc_dx, m_acc_dy, m_buttons;
 static int prev_buttons;
 static int last_blink = -1;
+
+/* Program-controlled SDL window state (one at a time). */
+static int sdl_win = -1;
+static int sdl_quit_pending;
+static int sdl_prev_buttons;
+static gfx_event_t sdl_mouse_q[32];
+static int sdl_mouse_qh, sdl_mouse_qt;
 
 static int taskbar_n;
 static int taskbar_win[MAX_WINDOWS];
@@ -90,12 +102,22 @@ static void open_editor(const char *name);
 static void open_browser(const char *url);
 static void open_paint(void);
 static void open_files(void);
+static void sdl_window_draw(window_t *win);
+static void clamp_cursor(void);
 
 static void gui_key_irq(int key) {
     int next = (key_head + 1) % KEY_RING;
     if (next != key_tail) {
         key_ring[key_head] = key;
         key_head = next;
+    }
+}
+
+static void gui_key_release_irq(int key) {
+    int next = (key_up_head + 1) % KEY_RING;
+    if (next != key_up_tail) {
+        key_up_ring[key_up_head] = key;
+        key_up_head = next;
     }
 }
 
@@ -112,6 +134,17 @@ static int pop_key(void) {
     if (key_head != key_tail) {
         r = key_ring[key_tail];
         key_tail = (key_tail + 1) % KEY_RING;
+    }
+    irq_restore(f);
+    return r;
+}
+
+static int pop_key_up(void) {
+    uint32_t f = irq_save();
+    int r = -1;
+    if (key_up_head != key_up_tail) {
+        r = key_up_ring[key_up_tail];
+        key_up_tail = (key_up_tail + 1) % KEY_RING;
     }
     irq_restore(f);
     return r;
@@ -182,6 +215,16 @@ static int find_app(int app) {
 
 static void close_window(int idx) {
     if (idx < 0 || idx >= MAX_WINDOWS || !windows[idx].used) return;
+    if (windows[idx].app == APP_SDL) {
+        if (windows[idx].sdl_pixels) {
+            kfree(windows[idx].sdl_pixels);
+            windows[idx].sdl_pixels = 0;
+        }
+        if (sdl_win == idx) {
+            sdl_win = -1;
+            sdl_quit_pending = 1;
+        }
+    }
     windows[idx].used = 0;
     int pos = -1;
     for (int i = 0; i < norder; i++) if (order[i] == idx) { pos = i; break; }
@@ -1643,6 +1686,182 @@ int gui_is_active(void) { return g_gui_active; }
 
 void gui_mark_dirty(void) { dirty = 1; }
 
+/* ---------------- program-controlled SDL window ---------------- */
+static void sdl_mouse_push(int type, int a, int b, int c, int d) {
+    int next = (sdl_mouse_qt + 1) % 32;
+    if (next == sdl_mouse_qh) return;
+    gfx_event_t *ev = &sdl_mouse_q[sdl_mouse_qt];
+    ev->type = type;
+    ev->a = a;
+    ev->b = b;
+    ev->c = c;
+    ev->d = d;
+    sdl_mouse_qt = next;
+}
+
+static int sdl_mouse_pop(gfx_event_t *ev) {
+    if (sdl_mouse_qh == sdl_mouse_qt) return 0;
+    *ev = sdl_mouse_q[sdl_mouse_qh];
+    sdl_mouse_qh = (sdl_mouse_qh + 1) % 32;
+    return 1;
+}
+
+static void sdl_process_mouse(void) {
+    if (sdl_win < 0 || !windows[sdl_win].used) return;
+    window_t *win = &windows[sdl_win];
+    int dx, dy, btns;
+    take_mouse(&dx, &dy, &btns);
+    if (dx || dy) {
+        cursor_x += dx;
+        cursor_y += dy;
+        clamp_cursor();
+        dirty = 1;
+    }
+
+    int left = btns & 1;
+    if (dragging == sdl_win) {
+        if (left) {
+            win->x = cursor_x - drag_off_x;
+            win->y = cursor_y - drag_off_y;
+            int sw = (int)vinfo.width, sh = (int)vinfo.height;
+            if (win->x > sw - 100) win->x = sw - 100;
+            if (win->x + win->w < 100) win->x = 100 - win->w;
+            if (win->y < 0) win->y = 0;
+            if (win->y > sh - TASKBAR_H - TITLE_H) win->y = sh - TASKBAR_H - TITLE_H;
+            dirty = 1;
+        } else {
+            dragging = -1;
+        }
+    }
+
+    int cmx = cursor_x - CX(win);
+    int cmy = cursor_y - CY(win);
+    if (dx || dy) sdl_mouse_push(GFX_EV_MOUSEMOTION, cmx, cmy, dx, dy);
+
+    int pressed = btns & ~sdl_prev_buttons;
+    int released = sdl_prev_buttons & ~btns;
+    for (int b = 0; b < 3; b++) {
+        int mask = 1 << b;
+        int btn = (b == 0) ? 1 : (b == 1 ? 3 : 2); /* SDL button number */
+        if (pressed & mask) {
+            if (b == 0 &&
+                point_in(cursor_x, cursor_y, win->x + win->w - 23, win->y + 3, 18, 18)) {
+                close_window(sdl_win);
+                sdl_prev_buttons = btns;
+                prev_buttons = btns;
+                return;
+            }
+            if (b == 0 && cursor_y >= win->y && cursor_y < win->y + TITLE_H &&
+                point_in(cursor_x, cursor_y, win->x, win->y, win->w, TITLE_H)) {
+                focus_window(sdl_win);
+                dragging = sdl_win;
+                drag_off_x = cursor_x - win->x;
+                drag_off_y = cursor_y - win->y;
+            } else if (point_in(cursor_x, cursor_y, CX(win), CY(win), CW(win), CH(win))) {
+                sdl_mouse_push(GFX_EV_MOUSEBUTTONDOWN, btn, cmx, cmy, 0);
+            }
+        }
+        if (released & mask) {
+            if (sdl_win >= 0)
+                sdl_mouse_push(GFX_EV_MOUSEBUTTONUP, btn, cmx, cmy, 0);
+        }
+    }
+    sdl_prev_buttons = btns;
+    prev_buttons = btns;
+}
+
+int gui_sdl_open(const char *title, int w, int h, int *out_w, int *out_h) {
+    if (!g_gui_active || sdl_win >= 0) return -1;
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    window_t *win = alloc_window(APP_SDL, title ? title : "SDL Window",
+                                 w + 2, h + TITLE_H + 1);
+    if (!win) return -1;
+    int idx = (int)(win - windows);
+    int cw = CW(win), ch = CH(win);
+    if (cw < 1 || ch < 1) {
+        close_window(idx);
+        sdl_quit_pending = 0;
+        return -1;
+    }
+    uint32_t *buf = (uint32_t *)kzalloc((size_t)cw * (size_t)ch * 4u);
+    if (!buf) {
+        close_window(idx);
+        sdl_quit_pending = 0;
+        return -1;
+    }
+    win->sdl_pixels = buf;
+    win->sdl_w = cw;
+    win->sdl_h = ch;
+    win->draw = sdl_window_draw;
+    sdl_win = idx;
+    sdl_quit_pending = 0;
+    sdl_mouse_qh = sdl_mouse_qt = 0;
+
+    int dx, dy, bt;
+    take_mouse(&dx, &dy, &bt);
+    (void)dx; (void)dy;
+    prev_buttons = bt;
+    sdl_prev_buttons = bt;
+    if (out_w) *out_w = cw;
+    if (out_h) *out_h = ch;
+    dirty = 1;
+    return 0;
+}
+
+void gui_sdl_close(void) {
+    if (sdl_win >= 0) close_window(sdl_win);
+    sdl_win = -1;
+    sdl_quit_pending = 0;
+    sdl_mouse_qh = sdl_mouse_qt = 0;
+    sdl_prev_buttons = 0;
+    dragging = -1;
+    dirty = 1;
+}
+
+int gui_sdl_present(const void *pixels, int w, int h) {
+    if (sdl_win < 0 || !pixels) return -1;
+    window_t *win = &windows[sdl_win];
+    if (!win->used || win->app != APP_SDL || !win->sdl_pixels) return -1;
+    int cw = w < win->sdl_w ? w : win->sdl_w;
+    int ch = h < win->sdl_h ? h : win->sdl_h;
+    if (cw <= 0 || ch <= 0) return 0;
+    const uint32_t *src = (const uint32_t *)pixels;
+    for (int row = 0; row < ch; row++)
+        memcpy(win->sdl_pixels + row * win->sdl_w, src + row * w, (size_t)cw * 4u);
+    dirty = 1;
+    return 0;
+}
+
+int gui_sdl_poll(gfx_event_t *ev) {
+    if (!ev) return -1;
+    if (sdl_win >= 0) sdl_process_mouse();
+    if (sdl_mouse_pop(ev)) return 1;
+    int k = pop_key();
+    if (k >= 0) {
+        ev->type = GFX_EV_KEYDOWN;
+        ev->a = k; ev->b = ev->c = ev->d = 0;
+        return 1;
+    }
+    k = pop_key_up();
+    if (k >= 0) {
+        ev->type = GFX_EV_KEYUP;
+        ev->a = k; ev->b = ev->c = ev->d = 0;
+        return 1;
+    }
+    if (sdl_quit_pending) {
+        sdl_quit_pending = 0;
+        ev->type = GFX_EV_QUIT;
+        ev->a = ev->b = ev->c = ev->d = 0;
+        return 1;
+    }
+    return 0;
+}
+
+void gui_sdl_tick(void) {
+    program_gui_tick();
+}
+
 /* ---------------- desktop ---------------- */
 typedef struct {
     int app;
@@ -1771,6 +1990,15 @@ static void draw_taskbar(void) {
     ksnprintf(clock, sizeof(clock), "%02d:%02d:%02d", t.hour, t.minute, t.second);
     fb_draw_text(w - 78, y0 + 13, clock, 0xE2E8F0, 0x0F172A, 1, 0);
     (void)h;
+}
+
+static void sdl_window_draw(window_t *win) {
+    int cw = CW(win), ch = CH(win);
+    fb_fill_rect(CX(win), CY(win), cw, ch, 0x000000);
+    if (!win->sdl_pixels || win->sdl_w <= 0 || win->sdl_h <= 0) return;
+    int w = win->sdl_w < cw ? win->sdl_w : cw;
+    int h = win->sdl_h < ch ? win->sdl_h : ch;
+    fb_blit(CX(win), CY(win), w, h, win->sdl_pixels, win->sdl_w);
 }
 
 static void draw_window(window_t *win) {
@@ -1955,14 +2183,20 @@ void gui_run(void) {
     mouse_capture = -1;
     taskbar_n = 0;
     key_head = key_tail = 0;
+    key_up_head = key_up_tail = 0;
     m_acc_dx = m_acc_dy = m_buttons = 0;
     prev_buttons = 0;
+    sdl_win = -1;
+    sdl_quit_pending = 0;
+    sdl_mouse_qh = sdl_mouse_qt = 0;
+    sdl_prev_buttons = 0;
     last_blink = -1;
     dirty = 1;
     cursor_x = (int)vinfo.width / 2;
     cursor_y = (int)vinfo.height / 2;
     g_gui_active = 1;
     keyboard_set_listener(gui_key_irq);
+    keyboard_set_release_listener(gui_key_release_irq);
     mouse_set_listener(gui_mouse_irq);
 
     open_terminal();
@@ -1997,6 +2231,7 @@ void gui_run(void) {
     }
 
     keyboard_set_listener(0);
+    keyboard_set_release_listener(0);
     mouse_set_listener(0);
     g_gui_active = 0;
     int dx, dy, btns;

@@ -124,3 +124,99 @@ int sys_net_close(int handle) {
                      : "memory");
     return ret;
 }
+
+int sys_gfx_open(gfx_window_t *req) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_GFX_OPEN), "b"(req), "c"(0), "d"(0)
+                     : "memory");
+    return ret;
+}
+
+void sys_gfx_close(int handle) {
+    __asm__ volatile("int $0x80"
+                     : : "a"(SYS_GFX_CLOSE), "b"(handle), "c"(0), "d"(0)
+                     : "memory");
+}
+
+int sys_gfx_present(int handle, const void *pixels) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_GFX_PRESENT), "b"(handle), "c"(pixels), "d"(0)
+                     : "memory");
+    return ret;
+}
+
+int sys_gfx_poll(int handle, gfx_event_t *ev) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_GFX_POLL), "b"(handle), "c"(ev), "d"(0)
+                     : "memory");
+    return ret;
+}
+
+int sys_writefile(const char *name, const void *buf, uint32_t len) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_WRITEFILE), "b"(name), "c"(buf), "d"(len)
+                     : "memory");
+    return ret;
+}
+
+int sys_mkdir(const char *path) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_MKDIR), "b"(path), "c"(0), "d"(0)
+                     : "memory");
+    return ret;
+}
+
+int sys_rmdir(const char *path) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_RMDIR), "b"(path), "c"(0), "d"(0)
+                     : "memory");
+    return ret;
+}
+
+int sys_unlink(const char *path) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_UNLINK), "b"(path), "c"(0), "d"(0)
+                     : "memory");
+    return ret;
+}
+
+int sys_readdir(const char *path, void *out, uint32_t max) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_READDIR), "b"(path), "c"(out), "d"(max)
+                     : "memory");
+    return ret;
+}
+
+int sys_stat_path(const char *path, annette_stat_t *st) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_STAT), "b"(path), "c"(st), "d"(0)
+                     : "memory");
+    return ret;
+}
+
+int sys_getcwd(char *buf, uint32_t size) {
+    int ret;
+    __asm__ volatile("int $0x80"
+                     : "=a"(ret)
+                     : "a"(SYS_GETCWD), "b"(buf), "c"(size), "d"(0)
+                     : "memory");
+    return ret;
+}

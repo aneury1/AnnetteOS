@@ -7,6 +7,7 @@
 #include "net.h"
 #include "tcp.h"
 #include "gui.h"
+#include "gfx.h"
 #include "io.h"
 
 #define SYS_EXIT     1
@@ -23,6 +24,17 @@
 #define SYS_NET_SEND    12
 #define SYS_NET_RECV    13
 #define SYS_NET_CLOSE   14
+#define SYS_GFX_OPEN    15
+#define SYS_GFX_CLOSE   16
+#define SYS_GFX_PRESENT 17
+#define SYS_GFX_POLL    18
+#define SYS_WRITEFILE   19
+#define SYS_MKDIR       20
+#define SYS_RMDIR       21
+#define SYS_UNLINK      22
+#define SYS_READDIR     23
+#define SYS_STAT        24
+#define SYS_GETCWD      25
 
 /* Keep in sync with user/include/annette.h */
 typedef struct {
@@ -60,6 +72,12 @@ static void prog_putc(char c) {
 
 static void prog_puts(const char *s) {
     while (*s) prog_putc(*s++);
+}
+
+static const char *resolve_user_path(const char *in, char *buf, size_t bufsz) {
+    if (!in) return NULL;
+    if (fs_normalize_path(in, fs_get_cwd(), buf, bufsz) != 0) return NULL;
+    return buf;
 }
 
 static int wait_key(void) {
@@ -141,11 +159,13 @@ void syscall_dispatch(uint32_t *regs) {
         ret = (int)timer_ticks();
         break;
     case SYS_READFILE: {
-        const char *name = (const char *)(uintptr_t)a;
+        char pathbuf[FS_PATH_MAX];
+        const char *name = resolve_user_path((const char *)(uintptr_t)a,
+                                             pathbuf, sizeof(pathbuf));
         char *buf = (char *)(uintptr_t)b;
         uint32_t max = c;
         uint32_t n = 0;
-        if (fs_read(name, buf, max, &n) != 0) { ret = -1; break; }
+        if (!name || fs_read(name, buf, max, &n) != 0) { ret = -1; break; }
         ret = (int)n;
         break;
     }
@@ -215,11 +235,137 @@ void syscall_dispatch(uint32_t *regs) {
         ret = net_tcp_close((int)a);
         break;
     }
+    case SYS_GFX_OPEN:
+        ret = gfx_open((gfx_window_t *)(uintptr_t)a);
+        break;
+    case SYS_GFX_CLOSE:
+        gfx_close((int)a);
+        ret = 0;
+        break;
+    case SYS_GFX_PRESENT:
+        ret = gfx_present((int)a, (const void *)(uintptr_t)b);
+        break;
+    case SYS_GFX_POLL:
+        ret = gfx_poll((int)a, (gfx_event_t *)(uintptr_t)b);
+        break;
+    case SYS_WRITEFILE: {
+        char pathbuf[FS_PATH_MAX];
+        const char *name = resolve_user_path((const char *)(uintptr_t)a,
+                                             pathbuf, sizeof(pathbuf));
+        const void *buf = (const void *)(uintptr_t)b;
+        uint32_t len = c;
+        if (!name || (len && !buf)) { ret = -1; break; }
+        ret = fs_write_file(name, buf, len);
+        break;
+    }
+    case SYS_MKDIR: {
+        char pathbuf[FS_PATH_MAX];
+        const char *path = resolve_user_path((const char *)(uintptr_t)a,
+                                             pathbuf, sizeof(pathbuf));
+        ret = path ? fs_mkdir(path) : -1;
+        break;
+    }
+    case SYS_RMDIR: {
+        char pathbuf[FS_PATH_MAX];
+        const char *path = resolve_user_path((const char *)(uintptr_t)a,
+                                             pathbuf, sizeof(pathbuf));
+        ret = path ? fs_rmdir(path) : -1;
+        break;
+    }
+    case SYS_UNLINK: {
+        char pathbuf[FS_PATH_MAX];
+        const char *path = resolve_user_path((const char *)(uintptr_t)a,
+                                             pathbuf, sizeof(pathbuf));
+        ret = path ? fs_remove(path) : -1;
+        break;
+    }
+    case SYS_READDIR: {
+        char pathbuf[FS_PATH_MAX];
+        const char *path = resolve_user_path((const char *)(uintptr_t)a,
+                                             pathbuf, sizeof(pathbuf));
+        fs_dirent_t *out = (fs_dirent_t *)(uintptr_t)b;
+        int max = (int)c;
+        ret = path ? fs_readdir(path, out, max) : -1;
+        break;
+    }
+    case SYS_STAT: {
+        char pathbuf[FS_PATH_MAX];
+        const char *path = resolve_user_path((const char *)(uintptr_t)a,
+                                             pathbuf, sizeof(pathbuf));
+        fs_info_t *out = (fs_info_t *)(uintptr_t)b;
+        if (!path || !out) { ret = -1; break; }
+        ret = fs_get_info(path, out);
+        break;
+    }
+    case SYS_GETCWD: {
+        char *buf = (char *)(uintptr_t)a;
+        uint32_t size = b;
+        if (!buf || size == 0) { ret = -1; break; }
+        const char *cwd = fs_get_cwd();
+        size_t n = strlen(cwd);
+        if (n + 1 > size) { ret = -1; break; }
+        memcpy(buf, cwd, n + 1);
+        ret = 0;
+        break;
+    }
     default:
         ret = -1;
         break;
     }
     regs[11] = (uint32_t)ret;
+}
+
+static uint16_t elf_rd16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t elf_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Load a static ELF32 i386 executable at its PT_LOAD virtual addresses. */
+static int load_elf32(const uint8_t *data, uint32_t size, uint32_t *entry_out) {
+    if (size < 52) return -1;
+    if (data[0] != 0x7f || data[1] != 'E' || data[2] != 'L' || data[3] != 'F') return -1;
+    if (data[4] != 1 || data[5] != 1) return -1; /* ELFCLASS32, little endian */
+    uint16_t e_type = elf_rd16(data + 16);
+    if (e_type != 2 && e_type != 3) return -1; /* ET_EXEC or ET_DYN (static) */
+    uint32_t entry = elf_rd32(data + 24);
+    uint32_t phoff = elf_rd32(data + 28);
+    uint16_t phentsize = elf_rd16(data + 42);
+    uint16_t phnum = elf_rd16(data + 44);
+    if (phentsize < 32 || phnum == 0 || phnum > 64) return -1;
+    if (phoff > size || (uint32_t)phnum * phentsize > size - phoff) return -1;
+
+    const uint32_t load_min = PROGRAM_LOAD_ADDR;
+    const uint32_t load_max = PROGRAM_LOAD_ADDR + 16u * 1024u * 1024u;
+    uint32_t max_end = load_min;
+    uint32_t min_start = 0xFFFFFFFFu;
+    int loaded = 0;
+    for (uint16_t i = 0; i < phnum; i++) {
+        const uint8_t *ph = data + phoff + (uint32_t)i * phentsize;
+        uint32_t p_type = elf_rd32(ph + 0);
+        if (p_type != 1) continue; /* PT_LOAD */
+        uint32_t p_offset = elf_rd32(ph + 4);
+        uint32_t p_vaddr = elf_rd32(ph + 8);
+        uint32_t p_filesz = elf_rd32(ph + 16);
+        uint32_t p_memsz = elf_rd32(ph + 20);
+        if (p_filesz > p_memsz) return -1;
+        if (p_offset > size || p_filesz > size - p_offset) return -1;
+        if (p_vaddr < load_min || p_memsz > load_max - p_vaddr) return -1;
+        if (p_memsz) {
+            uint8_t *dst = (uint8_t *)(uintptr_t)p_vaddr;
+            if (p_filesz) memcpy(dst, data + p_offset, p_filesz);
+            if (p_memsz > p_filesz) memset(dst + p_filesz, 0, p_memsz - p_filesz);
+            if (p_vaddr < min_start) min_start = p_vaddr;
+            if (p_vaddr + p_memsz > max_end) max_end = p_vaddr + p_memsz;
+            loaded = 1;
+        }
+    }
+    if (!loaded || entry < min_start || entry >= max_end) return -1;
+    *entry_out = entry;
+    return 0;
 }
 
 int program_run(const char *name, const char *args, prog_out_fn out, void *ctx, int *exit_code) {
@@ -238,12 +384,19 @@ int program_run(const char *name, const char *args, prog_out_fn out, void *ctx, 
     if (!f) return -1;
     if (f->size == 0 || f->size > PROGRAM_MAX_SIZE) return -2;
 
-    memcpy((void *)(uintptr_t)PROGRAM_LOAD_ADDR, f->data, f->size);
+    uint32_t entry = PROGRAM_LOAD_ADDR;
+    if (f->size >= 4 && f->data[0] == 0x7f && f->data[1] == 'E' &&
+        f->data[2] == 'L' && f->data[3] == 'F') {
+        if (load_elf32(f->data, f->size, &entry) != 0) return -3;
+    } else {
+        memcpy((void *)(uintptr_t)PROGRAM_LOAD_ADDR, f->data, f->size);
+    }
     g_out = out;
     g_out_ctx = ctx;
     g_prog_exit_code = 0;
     g_prog_active = 1;
-    program_call((void (*)(const char *))(uintptr_t)PROGRAM_LOAD_ADDR, args ? args : "");
+    program_call((void (*)(const char *))(uintptr_t)entry, args ? args : "");
+    gfx_program_cleanup();
     g_prog_active = 0;
     if (exit_code) *exit_code = g_prog_exit_code;
     return 0;

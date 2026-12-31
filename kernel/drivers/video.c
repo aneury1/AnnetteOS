@@ -250,6 +250,36 @@ void fb_draw_line(int x0, int y0, int x1, int y1, uint32_t rgb) {
     }
 }
 
+void fb_blit(int x, int y, int w, int h, const uint32_t *pixels, int stride) {
+    if (!vinfo.graphics || !vinfo.lfb || !pixels || w <= 0 || h <= 0) return;
+    int sx = 0, sy = 0;
+    if (x < 0) { sx -= x; w += x; x = 0; }
+    if (y < 0) { sy -= y; h += y; y = 0; }
+    if ((uint32_t)(x + w) > vinfo.width) w = (int)vinfo.width - x;
+    if ((uint32_t)(y + h) > vinfo.height) h = (int)vinfo.height - y;
+    if (w <= 0 || h <= 0) return;
+
+    for (int row = 0; row < h; row++) {
+        const uint32_t *src = pixels + (uint32_t)(sy + row) * (uint32_t)stride + sx;
+        uint8_t *dst = vinfo.lfb + (uint32_t)(y + row) * vinfo.pitch +
+                       (uint32_t)x * (vinfo.bpp / 8);
+        if (vinfo.bpp == 32) {
+            uint32_t *d = (uint32_t *)dst;
+            for (int col = 0; col < w; col++) d[col] = src[col] & 0x00FFFFFFu;
+        } else if (vinfo.bpp == 24) {
+            for (int col = 0; col < w; col++) {
+                uint32_t c = src[col];
+                dst[col * 3 + 0] = (uint8_t)(c & 0xFF);
+                dst[col * 3 + 1] = (uint8_t)((c >> 8) & 0xFF);
+                dst[col * 3 + 2] = (uint8_t)((c >> 16) & 0xFF);
+            }
+        } else if (vinfo.bpp == 16) {
+            uint16_t *d = (uint16_t *)dst;
+            for (int col = 0; col < w; col++) d[col] = rgb_to_565(src[col]);
+        }
+    }
+}
+
 int fb_text_width(const char *s, int scale) {
     if (scale < 1) scale = 1;
     return (int)strlen(s) * 8 * scale;

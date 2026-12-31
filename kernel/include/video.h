@@ -38,6 +38,8 @@ void fb_draw_rect(int x, int y, int w, int h, uint32_t rgb);
 void fb_draw_hline(int x, int y, int w, uint32_t rgb);
 void fb_draw_vline(int x, int y, int h, uint32_t rgb);
 void fb_draw_line(int x0, int y0, int x1, int y1, uint32_t rgb);
+/* Blit a 32-bit 0x00RRGGBB source image (stride in pixels) to the framebuffer. */
+void fb_blit(int x, int y, int w, int h, const uint32_t *pixels, int stride);
 void fb_draw_char(int x, int y, char c, uint32_t fg, uint32_t bg, int scale, int transparent);
 void fb_draw_text(int x, int y, const char *s, uint32_t fg, uint32_t bg, int scale, int transparent);
 int fb_text_width(const char *s, int scale);

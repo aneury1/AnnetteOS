@@ -29,10 +29,15 @@ static const char shiftmap[128] = {
 
 static volatile int shift_l, shift_r, caps, extended, ctrl;
 static volatile key_listener_t listener;
+static volatile key_release_listener_t release_listener;
+static int pressed_key[128];
+static int pressed_ext[128];
 
 #define KBD_RING_SIZE 128
 static volatile int ring[KBD_RING_SIZE];
 static volatile int ring_head, ring_tail;
+static volatile int release_ring[KBD_RING_SIZE];
+static volatile int release_head, release_tail;
 
 static void deliver(int key) {
     if (listener) {
@@ -46,24 +51,68 @@ static void deliver(int key) {
     }
 }
 
-static void handle_extended(uint8_t code) {
+static void deliver_release(int key) {
+    if (release_listener) {
+        release_listener(key);
+        return;
+    }
+    int next = (release_head + 1) % KBD_RING_SIZE;
+    if (next != release_tail) {
+        release_ring[release_head] = key;
+        release_head = next;
+    }
+}
+
+static int translate_key(uint8_t sc) {
+    if (sc >= 0x3B && sc <= 0x3E) return KEY_F1 + (sc - 0x3B);
+    if (sc == 0x1D || sc == 0x2A || sc == 0x36 || sc == 0x3A) return 0;
+    char base = keymap[sc];
+    if (!base) return 0;
+    if (base >= 'a' && base <= 'z' && ctrl)
+        return base - 'a' + 1; /* Ctrl+A..Z -> control codes */
+    int shift = shift_l || shift_r;
+    if (base >= 'a' && base <= 'z')
+        return (shift ^ caps) ? (base - 32) : base;
+    if (shift) {
+        char s = shiftmap[sc];
+        if (s) return (unsigned char)s;
+    }
+    return (unsigned char)base;
+}
+
+static int extended_key(uint8_t code) {
     switch (code) {
-    case 0x48: deliver(KEY_UP); break;
-    case 0x50: deliver(KEY_DOWN); break;
-    case 0x4B: deliver(KEY_LEFT); break;
-    case 0x4D: deliver(KEY_RIGHT); break;
-    case 0x47: deliver(KEY_HOME); break;
-    case 0x4F: deliver(KEY_END); break;
-    case 0x49: deliver(KEY_PGUP); break;
-    case 0x51: deliver(KEY_PGDN); break;
-    case 0x53: deliver(KEY_DELETE); break;
-    case 0x1C: deliver('\n'); break;
-    case 0x35: deliver('/'); break;
-    case 0x3B: deliver(KEY_F1); break;
-    case 0x3C: deliver(KEY_F2); break;
-    case 0x3D: deliver(KEY_F3); break;
-    case 0x3E: deliver(KEY_F4); break;
-    default: break;
+    case 0x48: return KEY_UP;
+    case 0x50: return KEY_DOWN;
+    case 0x4B: return KEY_LEFT;
+    case 0x4D: return KEY_RIGHT;
+    case 0x47: return KEY_HOME;
+    case 0x4F: return KEY_END;
+    case 0x49: return KEY_PGUP;
+    case 0x51: return KEY_PGDN;
+    case 0x53: return KEY_DELETE;
+    case 0x1C: return '\n';
+    case 0x35: return '/';
+    case 0x3B: return KEY_F1;
+    case 0x3C: return KEY_F2;
+    case 0x3D: return KEY_F3;
+    case 0x3E: return KEY_F4;
+    default: return 0;
+    }
+}
+
+static void handle_extended(uint8_t code, int down) {
+    if (down) {
+        int key = extended_key(code);
+        if (key) {
+            pressed_ext[code] = key;
+            deliver(key);
+        }
+    } else {
+        int key = pressed_ext[code];
+        if (!key) key = extended_key(code);
+        pressed_ext[code] = 0;
+        if (key) deliver_release(key);
     }
 }
 
@@ -73,40 +122,34 @@ void keyboard_handler(void) {
     if (sc == 0xE0) { extended = 1; return; }
     if (extended) {
         extended = 0;
-        if (!(sc & 0x80)) handle_extended(sc & 0x7F);
+        handle_extended(sc & 0x7F, !(sc & 0x80));
         return;
     }
     if (sc & 0x80) { /* key release */
         uint8_t code = sc & 0x7F;
-        if (code == 0x2A) shift_l = 0;
-        else if (code == 0x36) shift_r = 0;
-        else if (code == 0x1D) ctrl = 0;
+        if (code == 0x2A) { shift_l = 0; pressed_key[code] = 0; return; }
+        if (code == 0x36) { shift_r = 0; pressed_key[code] = 0; return; }
+        if (code == 0x1D) { ctrl = 0; pressed_key[code] = 0; return; }
+        if (code == 0x3A) { pressed_key[code] = 0; return; }
+        int key = pressed_key[code];
+        if (!key) {
+            if (code >= 0x3B && code <= 0x3E) key = KEY_F1 + (code - 0x3B);
+            else if (keymap[code]) key = (unsigned char)keymap[code];
+        }
+        pressed_key[code] = 0;
+        if (key) deliver_release(key);
         return;
     }
     if (sc == 0x2A) { shift_l = 1; return; }
     if (sc == 0x36) { shift_r = 1; return; }
     if (sc == 0x1D) { ctrl = 1; return; }
     if (sc == 0x3A) { caps = !caps; return; }
-    if (sc >= 0x3B && sc <= 0x3E) { /* F1..F4 are single-byte scancodes */
-        deliver(KEY_F1 + (sc - 0x3B));
-        return;
-    }
 
-    int shift = shift_l || shift_r;
-    char base = keymap[sc];
-    char c = 0;
-    if (base >= 'a' && base <= 'z' && ctrl) {
-        deliver(base - 'a' + 1); /* Ctrl+A..Z -> control codes */
-        return;
+    int key = translate_key(sc);
+    if (key) {
+        pressed_key[sc] = key;
+        deliver(key);
     }
-    if (base >= 'a' && base <= 'z') {
-        c = (shift ^ caps) ? (char)(base - 32) : base;
-    } else if (shift) {
-        c = shiftmap[sc];
-    } else {
-        c = base;
-    }
-    if (c) deliver((unsigned char)c);
 }
 
 void keyboard_init(void) {
@@ -114,17 +157,31 @@ void keyboard_init(void) {
     for (int i = 0; i < 16 && (inb(0x64) & 1); i++) (void)inb(0x60);
     shift_l = shift_r = caps = extended = ctrl = 0;
     ring_head = ring_tail = 0;
+    release_head = release_tail = 0;
     listener = 0;
+    release_listener = 0;
+    for (int i = 0; i < 128; i++) {
+        pressed_key[i] = 0;
+        pressed_ext[i] = 0;
+    }
     irq_register(1, keyboard_handler);
     pic_unmask(1);
 }
 
 void keyboard_set_listener(key_listener_t l) { listener = l; }
+void keyboard_set_release_listener(key_release_listener_t l) { release_listener = l; }
 
 int keyboard_getchar(void) {
     if (ring_head == ring_tail) return -1;
     int c = ring[ring_tail];
     ring_tail = (ring_tail + 1) % KBD_RING_SIZE;
+    return c;
+}
+
+int keyboard_get_release(void) {
+    if (release_head == release_tail) return -1;
+    int c = release_ring[release_tail];
+    release_tail = (release_tail + 1) % KBD_RING_SIZE;
     return c;
 }
 

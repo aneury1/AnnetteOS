@@ -4,11 +4,16 @@
  * Usage:
  *   tcc [options] <file.c> [program args...]
  *   tcc [options] -e '<C source>' [program args...]
+ *   tcc [options] -o <out.elf> <file.c> [file2.c ...]
+ *   tcc [options] -o <out.elf> -e '<C source>'
  *   cc  ... (shell alias for tcc)
  *
- * The driver compiles the source in memory with libtcc (TCC_OUTPUT_MEMORY),
- * relocates it, resolves main(), runs it in the current flat userland address
- * space, and returns main's exit status to the shell.
+ * Without -o the driver compiles the source in memory with libtcc
+ * (TCC_OUTPUT_MEMORY), relocates it, resolves main(), runs it in the current
+ * flat userland address space, and returns main's exit status to the shell.
+ * With -o it links a standalone static ELF32 executable against the
+ * AnnetteOS runtime image (annette_rt.o), with entry point _start at
+ * 0x00800000, and writes it through the VFS write syscall.
  */
 #include "annette.h"
 #include "libtcc.h"
@@ -23,6 +28,7 @@ void __tcc_run_atexit(void);
 #define MAX_TOKENS 128
 #define MAX_OPTS   32
 #define MAX_OPT_LEN 512
+#define MAX_SOURCES 8
 
 static char tok_src[2048];
 static char tok_dst[2048];
@@ -35,16 +41,19 @@ static int nopts;
 
 static void usage(void) {
     printf(
-        "TinyCC in-memory C compiler/runner for AnnetteOS\n"
+        "TinyCC compiler/runner for AnnetteOS\n"
         "Usage: tcc [options] <file.c> [program args...]\n"
         "       tcc [options] -e '<C source>' [program args...]\n"
+        "       tcc [options] -o <out.elf> <file.c> ...\n"
         "Options: -I<dir> -D<name>[=val] -U<name> -include <file>\n"
+        "         -o <file> (emit standalone static ELF executable)\n"
         "         -O0/-O1/-O2 -Wall/-W... -std=... -g -f... -m... -nostdinc -w\n"
         "Notes: source files come from initrd, ramfs or FAT; standard headers\n"
-        "       are built into tcc.bin.  Use 'write file.c text...' to create\n"
-        "       a small source file in ramfs/FAT before compiling.\n"
+        "       are built into tcc.bin.  With -o the output ELF is linked at\n"
+        "       0x00800000 with entry _start and can be run with 'run' or './'.\n"
         "Example: tcc -run hello.c\n"
-        "         tcc -e 'int main(){ printf(\"hi\\n\"); return 0; }'\n");
+        "         tcc -e 'int main(){ printf(\"hi\\n\"); return 0; }'\n"
+        "         tcc -o hello.elf hello.c && run hello.elf\n");
 }
 
 static void tokenize(const char *args) {
@@ -113,21 +122,63 @@ static void compiler_msg(void *opaque, const char *msg) {
         fprintf(stderr, "tcc: %s\n", msg);
 }
 
+static int apply_opts(TCCState *s) {
+    for (int i = 0; i < nopts; i++) {
+        const char *o = opts[i];
+        if (!strncmp(o, "-I", 2) && o[2]) {
+            if (tcc_add_include_path(s, o + 2) < 0)
+                return -1;
+        } else if (!strncmp(o, "-D", 2) && o[2]) {
+            tcc_define_symbol(s, o + 2, NULL);
+        } else if (!strncmp(o, "-U", 2) && o[2]) {
+            tcc_undefine_symbol(s, o + 2);
+        } else if (tcc_set_options(s, o) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int tcc_driver_main(const char *args) {
     tokenize(args);
 
-    const char *source_file = NULL;
+    const char *source_files[MAX_SOURCES];
+    int nsource_files = 0;
     const char *inline_source = NULL;
     const char *prog_name = "program";
     int source_arg = -1;
     int source_done = 0;
     int opt_error = 0;
+    const char *output_file = NULL;
+    int output_mode = 0;
+
+    /* Pre-scan for -o / --output so it may appear before or after sources. */
+    for (int i = 0; i < ntokens; i++) {
+        const char *a = tokens[i];
+        if (!strcmp(a, "-o") || !strcmp(a, "-output") || !strcmp(a, "--output")) {
+            if (i + 1 >= ntokens) {
+                fprintf(stderr, "tcc: option '%s' needs an output file\n", a);
+                return 2;
+            }
+            output_file = tokens[++i];
+            output_mode = 1;
+        } else if (!strncmp(a, "-o", 2) && a[2]) {
+            output_file = a + 2;
+            output_mode = 1;
+        }
+    }
 
     /* args comes from the shell without the "tcc"/"cc" command word;
      * tokens[0] is the first option or source file. */
     for (int i = 0; i < ntokens; i++) {
         const char *a = tokens[i];
         if (source_done) break; /* remaining tokens are program arguments */
+        if (!strcmp(a, "-o") || !strcmp(a, "-output") || !strcmp(a, "--output")) {
+            i++; /* value already captured by pre-scan */
+            continue;
+        }
+        if (!strncmp(a, "-o", 2) && a[2])
+            continue;
         if (!strcmp(a, "-h") || !strcmp(a, "--help") || !strcmp(a, "-help")) {
             usage();
             return 0;
@@ -141,9 +192,11 @@ static int tcc_driver_main(const char *args) {
                 return 2;
             }
             inline_source = tokens[++i];
-            source_arg = i + 1;
-            prog_name = "<eval>";
-            source_done = 1;
+            if (!output_mode) {
+                source_arg = i + 1;
+                prog_name = "<eval>";
+                source_done = 1;
+            }
             continue;
         }
         if (!strcmp(a, "--")) {
@@ -151,10 +204,16 @@ static int tcc_driver_main(const char *args) {
                 fprintf(stderr, "tcc: '--' must be followed by a source file\n");
                 return 2;
             }
-            source_file = tokens[++i];
-            source_arg = i + 1;
-            prog_name = source_file;
-            source_done = 1;
+            const char *sf = tokens[++i];
+            if (output_mode) {
+                if (nsource_files < MAX_SOURCES) source_files[nsource_files++] = sf;
+            } else {
+                source_files[0] = sf;
+                nsource_files = 1;
+                source_arg = i + 1;
+                prog_name = sf;
+                source_done = 1;
+            }
             continue;
         }
         if (a[0] == '-' && a[1]) {
@@ -188,97 +247,147 @@ static int tcc_driver_main(const char *args) {
                 add_opt(a, NULL);
                 continue;
             }
-            fprintf(stderr, "tcc: unsupported option '%s' (in-memory compile/run only)\n", a);
+            fprintf(stderr, "tcc: unsupported option '%s'\n", a);
             opt_error = 1;
             break;
         }
-        source_file = a;
+        if (output_mode) {
+            if (nsource_files >= MAX_SOURCES) {
+                fprintf(stderr, "tcc: too many source files\n");
+                return 2;
+            }
+            source_files[nsource_files++] = a;
+            prog_name = a;
+            continue;
+        }
+        source_files[0] = a;
+        nsource_files = 1;
         source_arg = i + 1;
         prog_name = a;
         source_done = 1;
     }
 
     if (opt_error) return 2;
-    if (!source_file && !inline_source) {
+    if (output_mode) {
+        if (!output_file || !output_file[0]) {
+            fprintf(stderr, "tcc: missing output file for -o\n");
+            return 2;
+        }
+        if (!inline_source && nsource_files == 0) {
+            usage();
+            return 2;
+        }
+    } else if (!inline_source && nsource_files == 0) {
         usage();
         return 2;
     }
 
-    /* Build argv for the compiled program. */
-    char *prog_argv[MAX_TOKENS + 2];
-    int prog_argc = 0;
-    prog_argv[prog_argc++] = (char *)(inline_source ? "<eval>" : prog_name);
-    if (source_arg < 0) source_arg = ntokens;
-    for (int i = source_arg; i < ntokens && prog_argc < MAX_TOKENS; i++)
-        prog_argv[prog_argc++] = tokens[i];
-    prog_argv[prog_argc] = NULL;
+    if (!output_mode) {
+        /* Build argv for the compiled program. */
+        char *prog_argv[MAX_TOKENS + 2];
+        int prog_argc = 0;
+        prog_argv[prog_argc++] = (char *)(inline_source ? "<eval>" : prog_name);
+        if (source_arg < 0) source_arg = ntokens;
+        for (int i = source_arg; i < ntokens && prog_argc < MAX_TOKENS; i++)
+            prog_argv[prog_argc++] = tokens[i];
+        prog_argv[prog_argc] = NULL;
 
+        TCCState *s = tcc_new();
+        if (!s) {
+            fprintf(stderr, "tcc: cannot create compiler state (out of memory)\n");
+            return 1;
+        }
+        tcc_set_error_func(s, NULL, compiler_msg);
+        if (tcc_set_options(s, "-nostdlib") < 0 || apply_opts(s) != 0) {
+            tcc_delete(s);
+            return 1;
+        }
+        if (tcc_set_output_type(s, TCC_OUTPUT_MEMORY) < 0) {
+            fprintf(stderr, "tcc: cannot initialize output\n");
+            tcc_delete(s);
+            return 1;
+        }
+        tcc_register_runtime(s);
+
+        int rc;
+        if (inline_source) {
+            rc = tcc_compile_string(s, inline_source);
+        } else {
+            rc = tcc_add_file(s, source_files[0]);
+        }
+        if (rc < 0) {
+            tcc_delete(s);
+            return 1;
+        }
+        if (tcc_relocate(s) < 0) {
+            fprintf(stderr, "tcc: relocation failed\n");
+            tcc_delete(s);
+            return 1;
+        }
+
+        void *entry = tcc_get_symbol(s, "main");
+        if (!entry) {
+            fprintf(stderr, "tcc: main() not defined\n");
+            tcc_delete(s);
+            return 1;
+        }
+
+        int (*prog_main)(int, char **, char **) =
+            (int (*)(int, char **, char **))entry;
+        static char *envp[] = { NULL };
+        errno = 0;
+        int ret = prog_main(prog_argc, prog_argv, envp);
+        __tcc_run_atexit();
+        tcc_delete(s);
+        return ret;
+    }
+
+    /* Standalone ELF output mode. */
     TCCState *s = tcc_new();
     if (!s) {
         fprintf(stderr, "tcc: cannot create compiler state (out of memory)\n");
         return 1;
     }
     tcc_set_error_func(s, NULL, compiler_msg);
-
-    if (tcc_set_options(s, "-nostdlib") < 0) {
+    if (tcc_set_options(s, "-nostdlib -static -Wl,-Ttext=0x00800000") < 0 ||
+        apply_opts(s) != 0) {
         tcc_delete(s);
         return 1;
     }
-    for (int i = 0; i < nopts; i++) {
-        const char *o = opts[i];
-        if (!strncmp(o, "-I", 2) && o[2]) {
-            if (tcc_add_include_path(s, o + 2) < 0) {
-                tcc_delete(s);
-                return 1;
-            }
-        } else if (!strncmp(o, "-D", 2) && o[2]) {
-            tcc_define_symbol(s, o + 2, NULL);
-        } else if (!strncmp(o, "-U", 2) && o[2]) {
-            tcc_undefine_symbol(s, o + 2);
-        } else if (tcc_set_options(s, o) < 0) {
+    if (tcc_set_output_type(s, TCC_OUTPUT_EXE) < 0) {
+        fprintf(stderr, "tcc: cannot initialize ELF output\n");
+        tcc_delete(s);
+        return 1;
+    }
+
+    /* Link against the self-contained runtime object embedded in initrd.
+     * Do not register tcc.bin-hosted runtime symbols in ELF output mode:
+     * they would bake addresses from this process into the output file. */
+    if (tcc_add_file(s, "/annette_rt.o") < 0) {
+        fprintf(stderr, "tcc: cannot load runtime object /annette_rt.o\n");
+        tcc_delete(s);
+        return 1;
+    }
+    if (inline_source) {
+        if (tcc_compile_string(s, inline_source) < 0) {
             tcc_delete(s);
             return 1;
         }
     }
-    if (tcc_set_output_type(s, TCC_OUTPUT_MEMORY) < 0) {
-        fprintf(stderr, "tcc: cannot initialize output\n");
+    for (int i = 0; i < nsource_files; i++) {
+        if (tcc_add_file(s, source_files[i]) < 0) {
+            tcc_delete(s);
+            return 1;
+        }
+    }
+    if (tcc_output_file(s, output_file) < 0) {
+        fprintf(stderr, "tcc: failed to write '%s'\n", output_file);
         tcc_delete(s);
         return 1;
     }
-
-    tcc_register_runtime(s);
-
-    int rc;
-    if (inline_source) {
-        rc = tcc_compile_string(s, inline_source);
-    } else {
-        rc = tcc_add_file(s, source_file);
-    }
-    if (rc < 0) {
-        tcc_delete(s);
-        return 1;
-    }
-
-    if (tcc_relocate(s) < 0) {
-        fprintf(stderr, "tcc: relocation failed\n");
-        tcc_delete(s);
-        return 1;
-    }
-
-    void *entry = tcc_get_symbol(s, "main");
-    if (!entry) {
-        fprintf(stderr, "tcc: main() not defined\n");
-        tcc_delete(s);
-        return 1;
-    }
-
-    int (*prog_main)(int, char **, char **) = (int (*)(int, char **, char **))entry;
-    static char *envp[] = { NULL };
-    errno = 0;
-    int ret = prog_main(prog_argc, prog_argv, envp);
-    __tcc_run_atexit();
     tcc_delete(s);
-    return ret;
+    printf("tcc: wrote %s\n", output_file);
+    return 0;
 }
 
 /* Run the driver on a dedicated stack so TCC's recursive parser never

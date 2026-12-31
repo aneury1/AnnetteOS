@@ -85,7 +85,8 @@ void shell_init(shell_session_t *sh, sh_out_fn out, void *ctx) {
     sh->out = out;
     sh->ctx = ctx;
     sh->hist_pos = -1;
-    strcpy(sh->cwd, "/");
+    strncpy(sh->cwd, fs_get_cwd(), sizeof(sh->cwd) - 1);
+    sh->cwd[sizeof(sh->cwd) - 1] = 0;
 }
 
 void shell_feed(shell_session_t *sh, int key) {
@@ -128,11 +129,12 @@ static void cmd_help(shell_session_t *sh) {
         "AnnetteOS shell commands:\n"
         "  help, about, clear, echo <text>        basic utilities\n"
         "  ls [path], cat <file>, rm <file>       files (initrd, ramfs and FAT)\n"
-        "  pwd, cd [dir], mkdir <dir>, rmdir <dir>\n"
+        "  pwd, cd [dir], mkdir <dir>, rmdir <dir>  unified VFS directories\n"
         "  write <file> [text], touch <file>, mv <src> <dst>\n"
         "  fat [info|sync]                        FAT filesystem status/flush\n"
-        "  run <prog> [args]                      run a userland program\n"
+        "  run <prog> [args]                      run a flat .bin or ELF program\n"
         "  tcc [opts] <file.c> | -e '<C code>'    compile and run C in memory (cc alias)\n"
+        "  tcc [opts] -o <out.elf> <file.c>       write a standalone static ELF\n"
         "  curl [options] <http://host/path>      HTTP client example (run curl --help)\n"
         "  browser [opts] [http://host/path]      tiny text web browser (run browser --help)\n"
         "  edit [file], open <app> [url]          GUI editor / apps (terminal, about, net, video, editor, browser, paint, files)\n"
@@ -191,12 +193,12 @@ static void cmd_mem(shell_session_t *sh) {
     sh_printf(sh, "Program load addr: 0x%08x (max %u KiB)\n", PROGRAM_LOAD_ADDR, PROGRAM_MAX_SIZE / 1024);
 }
 
-/* Resolve a shell argument into a canonical absolute FAT path using the
+/* Resolve a shell argument into a canonical absolute VFS/FAT path using the
  * session's current working directory. */
-static void shell_fat_path(shell_session_t *sh, const char *arg,
-                           char *out, size_t out_size) {
+static void shell_path(shell_session_t *sh, const char *arg,
+                       char *out, size_t out_size) {
     if (!arg || !arg[0]) arg = ".";
-    if (fat_normalize_path(arg, sh->cwd, out, out_size) != FAT_OK) {
+    if (fs_normalize_path(arg, sh->cwd, out, out_size) != 0) {
         out[0] = '/';
         out[1] = 0;
     }
@@ -207,26 +209,61 @@ static void print_fat_error(shell_session_t *sh, const char *cmd,
     sh_printf(sh, "%s: %s: %s\n", cmd, path ? path : "?", fat_error_str(err));
 }
 
-static int fat_ls_cb(const fat_dirent_t *ent, void *ctx) {
+static int ls_dir_cb(const char *name, uint32_t size, int is_dir,
+                     int source, void *ctx) {
     shell_session_t *sh = (shell_session_t *)ctx;
-    if (ent->is_dir) {
-        sh_printf(sh, "%-24s %8s  [fat dir]\n", ent->name, "<DIR>");
-    } else {
-        if (ent->short_name[0] && strcmp(ent->short_name, ent->name) != 0)
-            sh_printf(sh, "%-24s %8u  [fat] (%s)\n", ent->name, ent->size, ent->short_name);
-        else
-            sh_printf(sh, "%-24s %8u  [fat]\n", ent->name, ent->size);
-    }
+    const char *tag = (source == FS_SRC_FAT) ? "fat" :
+                      (source == FS_SRC_INITRD) ? "initrd" : "ramfs";
+    if (is_dir)
+        sh_printf(sh, "%-24s %8s  [%s dir]\n", name, "<DIR>", tag);
+    else
+        sh_printf(sh, "%-24s %8u  [%s]\n", name, size, tag);
     return 0;
 }
 
-static void print_fat_file(shell_session_t *sh, const char *path,
-                           const fat_dirent_t *de) {
+static void cmd_ls(shell_session_t *sh, const char *arg) {
+    char path[FAT_PATH_MAX];
+    shell_path(sh, arg ? arg : ".", path, sizeof(path));
+    fs_info_t info;
+    if (fs_get_info(path, &info) != 0 || !info.is_dir) {
+        if (fs_get_info(path, &info) == 0) {
+            const file_entry_t *vf = fs_find_virtual(path);
+            const char *tag = vf ? (fs_is_initrd(vf) ? "initrd" : "ramfs") : "fat";
+            sh_printf(sh, "%-24s %8u  [%s]\n", strrchr(path, '/') ? strrchr(path, '/') + 1 : path,
+                      info.size, tag);
+            return;
+        }
+        sh_printf(sh, "ls: %s: not found\n", arg ? arg : path);
+        return;
+    }
+    if (fs_list_dir(path, ls_dir_cb, sh) != 0)
+        sh_printf(sh, "ls: %s: cannot list directory\n", arg ? arg : path);
+}
+
+static void cmd_cat(shell_session_t *sh, const char *name) {
+    if (!name) { sh_puts(sh, "usage: cat <file>\n"); return; }
+    char path[FAT_PATH_MAX];
+    shell_path(sh, name, path, sizeof(path));
+    if (fs_is_dir(path)) { sh_printf(sh, "cat: %s: is a directory\n", name); return; }
+    const file_entry_t *f = fs_find_virtual(path);
+    if (f) {
+        for (uint32_t i = 0; i < f->size; i++) {
+            char c = (char)f->data[i];
+            if (c == '\n' || c == '\t' || c >= 32) sh_putc(sh, c == '\r' ? ' ' : c);
+        }
+        if (f->size == 0 || f->data[f->size - 1] != '\n') sh_putc(sh, '\n');
+        return;
+    }
+    if (!fat_mounted()) { sh_printf(sh, "cat: %s: not found\n", name); return; }
+    fat_dirent_t de;
+    int r = fat_stat(path, &de);
+    if (r != FAT_OK) { print_fat_error(sh, "cat", name, r); return; }
+    if (de.is_dir) { sh_printf(sh, "cat: %s: is a directory\n", name); return; }
     uint8_t buf[256];
     char last = '\n';
     uint32_t off = 0;
-    while (off < de->size) {
-        uint32_t chunk = de->size - off;
+    while (off < de.size) {
+        uint32_t chunk = de.size - off;
         if (chunk > sizeof(buf)) chunk = sizeof(buf);
         int n = fat_read_at(path, off, buf, chunk);
         if (n <= 0) { sh_puts(sh, "\ncat: read error\n"); return; }
@@ -241,96 +278,20 @@ static void print_fat_file(shell_session_t *sh, const char *path,
     if (last != '\n') sh_putc(sh, '\n');
 }
 
-static void cmd_ls(shell_session_t *sh, const char *arg) {
-    char path[FAT_PATH_MAX];
-    if (!arg) {
-        if (sh->cwd[0] == '/' && sh->cwd[1] == 0) {
-            static char buf[2048];
-            fs_list(buf, sizeof(buf));
-            sh_puts(sh, buf);
-            if (fat_mounted() && fat_list("/", fat_ls_cb, sh) != FAT_OK) {
-                /* directory scan error; root was already listed */
-            }
-        } else if (fat_mounted()) {
-            int r = fat_list(sh->cwd, fat_ls_cb, sh);
-            if (r != FAT_OK) print_fat_error(sh, "ls", sh->cwd, r);
-        } else {
-            sh_puts(sh, "ls: no FAT volume mounted\n");
-        }
-        return;
-    }
-
-    /* Bare names can also refer to embedded initrd / ramfs files. */
-    const file_entry_t *vf = 0;
-    if (!strchr(arg, '/') && !strchr(arg, '\\') && !strchr(arg, ':'))
-        vf = fs_find_virtual(arg);
-    if (vf) {
-        sh_printf(sh, "%-24s %8u  [%s]\n", vf->name, vf->size,
-                  fs_is_initrd(vf) ? "initrd" : "ramfs");
-        return;
-    }
-    if (!fat_mounted()) {
-        sh_printf(sh, "ls: %s: not found (no FAT volume mounted)\n", arg);
-        return;
-    }
-    shell_fat_path(sh, arg, path, sizeof(path));
-    fat_dirent_t de;
-    int r = fat_stat(path, &de);
-    if (r != FAT_OK) { print_fat_error(sh, "ls", arg, r); return; }
-    if (de.is_dir) {
-        r = fat_list(path, fat_ls_cb, sh);
-        if (r != FAT_OK) print_fat_error(sh, "ls", arg, r);
-    } else if (de.short_name[0] && strcmp(de.short_name, de.name) != 0) {
-        sh_printf(sh, "%-24s %8u  [fat] (%s)\n", de.name, de.size, de.short_name);
-    } else {
-        sh_printf(sh, "%-24s %8u  [fat]\n", de.name, de.size);
-    }
-}
-
-static void cmd_cat(shell_session_t *sh, const char *name) {
-    if (!name) { sh_puts(sh, "usage: cat <file>\n"); return; }
-    const file_entry_t *f = fs_find_virtual(name);
-    if (f) {
-        for (uint32_t i = 0; i < f->size; i++) {
-            char c = (char)f->data[i];
-            if (c == '\n' || c == '\t' || c >= 32) sh_putc(sh, c == '\r' ? ' ' : c);
-        }
-        if (f->size == 0 || f->data[f->size - 1] != '\n') sh_putc(sh, '\n');
-        return;
-    }
-    if (!fat_mounted()) { sh_printf(sh, "cat: %s: not found\n", name); return; }
-    char path[FAT_PATH_MAX];
-    shell_fat_path(sh, name, path, sizeof(path));
-    fat_dirent_t de;
-    int r = fat_stat(path, &de);
-    if (r != FAT_OK) { print_fat_error(sh, "cat", name, r); return; }
-    if (de.is_dir) { sh_printf(sh, "cat: %s: is a directory\n", name); return; }
-    print_fat_file(sh, path, &de);
-}
-
 static void cmd_run(shell_session_t *sh, const char *name, const char *args) {
     if (!name) { sh_puts(sh, "usage: run <program> [args]\n"); return; }
-    if (name[0] == '.' && name[1] == '/') name += 2;
-    char fatpath[FAT_PATH_MAX];
-    const char *runname = name;
-    int has_virtual = fs_find_virtual(name) != 0;
-    if (!has_virtual && !strchr(name, '.')) {
-        char vname[64];
-        if (strlen(name) + 5 < sizeof(vname)) {
-            strcpy(vname, name);
-            strcat(vname, ".bin");
-            has_virtual = fs_find_virtual(vname) != 0;
-        }
-    }
-    if (!has_virtual && fat_mounted()) {
-        shell_fat_path(sh, name, fatpath, sizeof(fatpath));
-        runname = fatpath;
-    }
+    char path[FAT_PATH_MAX];
+    shell_path(sh, name, path, sizeof(path));
     int code = 0;
     g_request_gui_restart = 0;
-    int rc = program_run(runname, args, sh->out, sh->ctx, &code);
+    int rc = program_run(path, args, sh->out, sh->ctx, &code);
+    if (rc == -1 && strcmp(path, name) != 0) {
+        /* Keep initrd utilities such as 'tcc' reachable from subdirectories. */
+        rc = program_run(name, args, sh->out, sh->ctx, &code);
+    }
     if (rc == -1) sh_printf(sh, "run: %s: program not found (try 'ls')\n", name);
     else if (rc == -2) sh_printf(sh, "run: %s: invalid program size\n", name);
+    else if (rc == -3) sh_printf(sh, "run: %s: invalid ELF executable\n", name);
     else sh_printf(sh, "[program exited with code %d]\n", code);
 }
 
@@ -521,51 +482,56 @@ static void cmd_video(shell_session_t *sh, int argc, char **argv) {
     sh_puts(sh, "usage: video [list] | video set <WxH>\n");
 }
 
-/* ---------------- FAT filesystem commands ---------------- */
+/* ---------------- filesystem commands ---------------- */
 static void cmd_cd(shell_session_t *sh, const char *arg) {
-    if (!fat_mounted()) { sh_puts(sh, "cd: no FAT volume mounted\n"); return; }
     char path[FAT_PATH_MAX];
-    shell_fat_path(sh, arg ? arg : "/", path, sizeof(path));
-    fat_dirent_t de;
-    int r = fat_stat(path, &de);
-    if (r != FAT_OK) { print_fat_error(sh, "cd", arg ? arg : "/", r); return; }
-    if (!de.is_dir) { sh_printf(sh, "cd: %s: not a directory\n", arg ? arg : "/"); return; }
-    strncpy(sh->cwd, path, sizeof(sh->cwd) - 1);
+    shell_path(sh, arg ? arg : "/", path, sizeof(path));
+    if (!fs_is_dir(path)) {
+        sh_printf(sh, "cd: %s: not a directory\n", arg ? arg : "/");
+        return;
+    }
+    if (fs_set_cwd(path) != 0) {
+        sh_printf(sh, "cd: %s: not a directory\n", arg ? arg : "/");
+        return;
+    }
+    strncpy(sh->cwd, fs_get_cwd(), sizeof(sh->cwd) - 1);
     sh->cwd[sizeof(sh->cwd) - 1] = 0;
 }
 
 static void cmd_rm(shell_session_t *sh, const char *arg) {
     if (!arg) { sh_puts(sh, "usage: rm <file>\n"); return; }
-    if (ramfs_remove(arg) == 0) {
-        sh_printf(sh, "removed %s [ramfs]\n", arg);
+    char path[FAT_PATH_MAX];
+    shell_path(sh, arg, path, sizeof(path));
+    if (fs_is_dir(path)) {
+        sh_printf(sh, "rm: %s: is a directory (use rmdir)\n", arg);
         return;
     }
-    if (!fat_mounted()) { sh_printf(sh, "rm: %s: not found in ramfs\n", arg); return; }
-    char path[FAT_PATH_MAX];
-    shell_fat_path(sh, arg, path, sizeof(path));
-    int r = fat_delete(path);
-    if (r == FAT_EISDIR) { sh_printf(sh, "rm: %s: is a directory (use rmdir)\n", arg); return; }
-    if (r != FAT_OK) { print_fat_error(sh, "rm", arg, r); return; }
-    sh_printf(sh, "removed %s [fat]\n", arg);
+    if (fs_remove(path) != 0) {
+        sh_printf(sh, "rm: %s: not found or cannot remove\n", arg);
+        return;
+    }
+    sh_printf(sh, "removed %s\n", path);
 }
 
 static void cmd_mkdir(shell_session_t *sh, const char *arg) {
     if (!arg) { sh_puts(sh, "usage: mkdir <dir>\n"); return; }
-    if (!fat_mounted()) { sh_puts(sh, "mkdir: no FAT volume mounted\n"); return; }
     char path[FAT_PATH_MAX];
-    shell_fat_path(sh, arg, path, sizeof(path));
-    int r = fat_mkdir(path);
-    if (r != FAT_OK) { print_fat_error(sh, "mkdir", arg, r); return; }
+    shell_path(sh, arg, path, sizeof(path));
+    if (fs_mkdir(path) != 0) {
+        sh_printf(sh, "mkdir: %s: cannot create directory\n", arg);
+        return;
+    }
     sh_printf(sh, "created directory %s\n", path);
 }
 
 static void cmd_rmdir(shell_session_t *sh, const char *arg) {
     if (!arg) { sh_puts(sh, "usage: rmdir <dir>\n"); return; }
-    if (!fat_mounted()) { sh_puts(sh, "rmdir: no FAT volume mounted\n"); return; }
     char path[FAT_PATH_MAX];
-    shell_fat_path(sh, arg, path, sizeof(path));
-    int r = fat_rmdir(path);
-    if (r != FAT_OK) { print_fat_error(sh, "rmdir", arg, r); return; }
+    shell_path(sh, arg, path, sizeof(path));
+    if (fs_rmdir(path) != 0) {
+        sh_printf(sh, "rmdir: %s: cannot remove directory\n", arg);
+        return;
+    }
     sh_printf(sh, "removed directory %s\n", path);
 }
 
@@ -584,59 +550,42 @@ static void cmd_write(shell_session_t *sh, int argc, char **argv) {
     if (len > 0 && len + 1 < sizeof(data)) data[len++] = '\n';
     data[len] = 0;
 
-    if (!fat_mounted()) {
-        if (strchr(arg, '/') || strchr(arg, '\\') || strchr(arg, ':')) {
-            sh_puts(sh, "write: no FAT volume mounted\n");
-            return;
-        }
-        int rc = ramfs_write(arg, data, len);
-        if (rc != 0) { sh_printf(sh, "write: failed (%d)\n", rc); return; }
-        sh_printf(sh, "wrote %u bytes to %s [ramfs]\n", len, arg);
-        return;
-    }
     char path[FAT_PATH_MAX];
-    shell_fat_path(sh, arg, path, sizeof(path));
-    int r = fat_write_file(path, data, len);
-    if (r != FAT_OK) { print_fat_error(sh, "write", arg, r); return; }
-    sh_printf(sh, "wrote %u bytes to %s [fat]\n", len, path);
+    shell_path(sh, arg, path, sizeof(path));
+    int rc = fs_write_file(path, data, len);
+    if (rc != 0) { sh_printf(sh, "write: %s: failed (%d)\n", arg, rc); return; }
+    fs_info_t info;
+    fs_get_info(path, &info);
+    sh_printf(sh, "wrote %u bytes to %s [%s]\n", len, path, info.is_fat ? "fat" : "ramfs");
 }
 
 static void cmd_touch(shell_session_t *sh, const char *arg) {
     if (!arg) { sh_puts(sh, "usage: touch <file>\n"); return; }
-    if (!fat_mounted()) {
-        if (strchr(arg, '/') || strchr(arg, '\\') || strchr(arg, ':')) {
-            sh_puts(sh, "touch: no FAT volume mounted\n");
-            return;
-        }
-        int rc = ramfs_write(arg, "", 0);
-        if (rc != 0) sh_printf(sh, "touch: failed (%d)\n", rc);
-        return;
-    }
     char path[FAT_PATH_MAX];
-    shell_fat_path(sh, arg, path, sizeof(path));
-    fat_dirent_t de;
-    int r = fat_stat(path, &de);
-    if (r == FAT_OK) {
-        if (de.is_dir) sh_printf(sh, "touch: %s: is a directory\n", arg);
+    shell_path(sh, arg, path, sizeof(path));
+    fs_info_t info;
+    if (fs_get_info(path, &info) == 0) {
+        if (info.is_dir) sh_printf(sh, "touch: %s: is a directory\n", arg);
         else sh_printf(sh, "touch: %s already exists\n", path);
         return;
     }
-    if (r != FAT_ENOENT) { print_fat_error(sh, "touch", arg, r); return; }
-    r = fat_write_file(path, "", 0);
-    if (r != FAT_OK) { print_fat_error(sh, "touch", arg, r); return; }
-    sh_printf(sh, "created %s [fat]\n", path);
+    int rc = fs_write_file(path, "", 0);
+    if (rc != 0) { sh_printf(sh, "touch: %s: failed (%d)\n", arg, rc); return; }
+    fs_get_info(path, &info);
+    sh_printf(sh, "created %s [%s]\n", path, info.is_fat ? "fat" : "ramfs");
 }
 
 static void cmd_mv(shell_session_t *sh, const char *src, const char *dst) {
     if (!src || !dst) { sh_puts(sh, "usage: mv <src> <dst>\n"); return; }
-    if (!fat_mounted()) { sh_puts(sh, "mv: no FAT volume mounted\n"); return; }
     char spath[FAT_PATH_MAX], dpath[FAT_PATH_MAX];
-    shell_fat_path(sh, src, spath, sizeof(spath));
-    shell_fat_path(sh, dst, dpath, sizeof(dpath));
-    fat_dirent_t sde, dde;
-    int r = fat_stat(spath, &sde);
-    if (r != FAT_OK) { print_fat_error(sh, "mv", src, r); return; }
-    if (fat_stat(dpath, &dde) == FAT_OK && dde.is_dir) {
+    shell_path(sh, src, spath, sizeof(spath));
+    shell_path(sh, dst, dpath, sizeof(dpath));
+    fs_info_t sinfo, dinfo;
+    if (fs_get_info(spath, &sinfo) != 0) {
+        sh_printf(sh, "mv: %s: not found\n", src);
+        return;
+    }
+    if (fs_get_info(dpath, &dinfo) == 0 && dinfo.is_dir) {
         const char *base = strrchr(spath, '/');
         base = base ? base + 1 : spath;
         size_t dl = strlen(dpath);
@@ -645,8 +594,10 @@ static void cmd_mv(shell_session_t *sh, const char *src, const char *dst) {
             strcpy(dpath + dl, base);
         }
     }
-    r = fat_rename(spath, dpath);
-    if (r != FAT_OK) { print_fat_error(sh, "mv", src, r); return; }
+    if (fs_rename(spath, dpath) != 0) {
+        sh_printf(sh, "mv: cannot rename %s -> %s\n", src, dst);
+        return;
+    }
     sh_printf(sh, "renamed %s -> %s\n", spath, dpath);
 }
 
@@ -712,6 +663,9 @@ static const char *line_tail_after(const char *line, int ntokens) {
 }
 
 void shell_run_line(shell_session_t *sh, const char *line) {
+    /* Keep terminal sessions in sync with the kernel's current VFS cwd. */
+    strncpy(sh->cwd, fs_get_cwd(), sizeof(sh->cwd) - 1);
+    sh->cwd[sizeof(sh->cwd) - 1] = 0;
     /* strip leading whitespace */
     while (*line == ' ' || *line == '\t') line++;
     if (!*line) return;
@@ -854,18 +808,15 @@ void shell_run_line(shell_session_t *sh, const char *line) {
     else if (!strcmp(cmd, "exit") || !strcmp(cmd, "logout")) {
         sh_puts(sh, "Use 'reboot' or 'shutdown' to leave AnnetteOS.\n");
     }
-    else if (strstr(cmd, ".bin")) {
-        int exists = fs_find_virtual(cmd) != 0;
-        if (!exists && fat_mounted()) {
-            char fpath[FAT_PATH_MAX];
-            shell_fat_path(sh, cmd, fpath, sizeof(fpath));
-            fat_dirent_t de;
-            exists = (fat_stat(fpath, &de) == FAT_OK && !de.is_dir);
-        }
-        if (exists) cmd_run(sh, cmd, argc > 1 ? line_tail_after(line, 1) : "");
-        else sh_printf(sh, "Unknown command: %s (type 'help')\n", cmd);
-    }
     else {
-        sh_printf(sh, "Unknown command: %s (type 'help')\n", cmd);
+        char cpath[FAT_PATH_MAX];
+        shell_path(sh, cmd, cpath, sizeof(cpath));
+        fs_info_t cinfo;
+        int exists = (fs_get_info(cpath, &cinfo) == 0 && !cinfo.is_dir);
+        if (exists) {
+            cmd_run(sh, cmd, argc > 1 ? line_tail_after(line, 1) : "");
+        } else {
+            sh_printf(sh, "Unknown command: %s (type 'help')\n", cmd);
+        }
     }
 }

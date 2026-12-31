@@ -17,7 +17,10 @@
 #include <time.h>
 #include <math.h>
 #include <sys/time.h>
+#include <sys/stat.h>
+#include <dirent.h>
 #include <sys/mman.h>
+#include <SDL2/SDL.h>
 #include "prog_include/annette.h"
 
 extern void *alloca(size_t);
@@ -179,6 +182,11 @@ void tcc_register_runtime(TCCState *s) {
     SYM(mkdir);
     SYM(rmdir);
     SYM(access);
+    SYM(stat);
+    SYM(fstat);
+    SYM(opendir);
+    SYM(readdir);
+    SYM(closedir);
     SYM(isatty);
     SYM(getcwd);
 
@@ -240,8 +248,140 @@ void tcc_register_runtime(TCCState *s) {
     SYM(sys_net_send);
     SYM(sys_net_recv);
     SYM(sys_net_close);
+    SYM(sys_gfx_open);
+    SYM(sys_gfx_close);
+    SYM(sys_gfx_present);
+    SYM(sys_gfx_poll);
+    SYM(sys_writefile);
+    SYM(sys_mkdir);
+    SYM(sys_rmdir);
+    SYM(sys_unlink);
+    SYM(sys_readdir);
+    SYM(sys_stat_path);
+    SYM(sys_getcwd);
     SYM(readline);
     SYM(format_ip);
+
+    /* SDL2-compatible software SDK */
+    SYM(SDL_AddEventWatch);
+    SYM(SDL_AllocFormat);
+    SYM(SDL_BlitScaled);
+    SYM(SDL_BlitSurface);
+    SYM(SDL_ClearError);
+    SYM(SDL_CreateRGBSurface);
+    SYM(SDL_CreateRGBSurfaceWithFormat);
+    SYM(SDL_CreateRGBSurfaceWithFormatFrom);
+    SYM(SDL_CreateRenderer);
+    SYM(SDL_CreateTexture);
+    SYM(SDL_CreateTextureFromSurface);
+    SYM(SDL_CreateWindow);
+    SYM(SDL_DelEventWatch);
+    SYM(SDL_Delay);
+    SYM(SDL_DestroyRenderer);
+    SYM(SDL_DestroyTexture);
+    SYM(SDL_DestroyWindow);
+    SYM(SDL_EventState);
+    SYM(SDL_FillRect);
+    SYM(SDL_FillRects);
+    SYM(SDL_FreeFormat);
+    SYM(SDL_FreeSurface);
+    SYM(SDL_GetCurrentDisplayMode);
+    SYM(SDL_GetCurrentVideoDriver);
+    SYM(SDL_GetDesktopDisplayMode);
+    SYM(SDL_GetError);
+    SYM(SDL_GetGlobalMouseState);
+    SYM(SDL_GetKeyFromName);
+    SYM(SDL_GetKeyFromScancode);
+    SYM(SDL_GetKeyName);
+    SYM(SDL_GetKeyboardState);
+    SYM(SDL_GetModState);
+    SYM(SDL_GetMouseState);
+    SYM(SDL_GetNumVideoDisplays);
+    SYM(SDL_GetPerformanceCounter);
+    SYM(SDL_GetPerformanceFrequency);
+    SYM(SDL_GetPixelFormatName);
+    SYM(SDL_GetRelativeMouseMode);
+    SYM(SDL_GetRelativeMouseState);
+    SYM(SDL_GetRenderDrawBlendMode);
+    SYM(SDL_GetRenderDrawColor);
+    SYM(SDL_GetRendererOutputSize);
+    SYM(SDL_GetRevision);
+    SYM(SDL_GetScancodeFromKey);
+    SYM(SDL_GetScancodeName);
+    SYM(SDL_GetSurfaceBlendMode);
+    SYM(SDL_GetTextureAlphaMod);
+    SYM(SDL_GetTextureBlendMode);
+    SYM(SDL_GetTicks);
+    SYM(SDL_GetTicks64);
+    SYM(SDL_GetVersion);
+    SYM(SDL_GetWindowPosition);
+    SYM(SDL_GetWindowSize);
+    SYM(SDL_GetWindowSurface);
+    SYM(SDL_HideWindow);
+    SYM(SDL_Init);
+    SYM(SDL_InitSubSystem);
+    SYM(SDL_IsTextInputActive);
+    SYM(SDL_LoadBMP);
+    SYM(SDL_LockSurface);
+    SYM(SDL_Log);
+    SYM(SDL_LogSetPriority);
+    SYM(SDL_MapRGB);
+    SYM(SDL_MapRGBA);
+    SYM(SDL_PixelFormatEnumToMasks);
+    SYM(SDL_PollEvent);
+    SYM(SDL_PumpEvents);
+    SYM(SDL_PushEvent);
+    SYM(SDL_QueryTexture);
+    SYM(SDL_Quit);
+    SYM(SDL_QuitSubSystem);
+    SYM(SDL_RaiseWindow);
+    SYM(SDL_RenderClear);
+    SYM(SDL_RenderCopy);
+    SYM(SDL_RenderCopyEx);
+    SYM(SDL_RenderDrawLine);
+    SYM(SDL_RenderDrawLines);
+    SYM(SDL_RenderDrawPoint);
+    SYM(SDL_RenderDrawPoints);
+    SYM(SDL_RenderDrawRect);
+    SYM(SDL_RenderDrawRects);
+    SYM(SDL_RenderFillRect);
+    SYM(SDL_RenderFillRects);
+    SYM(SDL_RenderGetLogicalSize);
+    SYM(SDL_RenderGetScale);
+    SYM(SDL_RenderPresent);
+    SYM(SDL_RenderReadPixels);
+    SYM(SDL_RenderSetLogicalSize);
+    SYM(SDL_RenderSetScale);
+    SYM(SDL_SetError);
+    SYM(SDL_SetEventFilter);
+    SYM(SDL_SetModState);
+    SYM(SDL_SetRelativeMouseMode);
+    SYM(SDL_SetRenderDrawBlendMode);
+    SYM(SDL_SetRenderDrawColor);
+    SYM(SDL_SetRenderTarget);
+    SYM(SDL_SetSurfaceAlphaMod);
+    SYM(SDL_SetSurfaceBlendMode);
+    SYM(SDL_SetSurfaceColorMod);
+    SYM(SDL_SetTextInputRect);
+    SYM(SDL_SetTextureAlphaMod);
+    SYM(SDL_SetTextureBlendMode);
+    SYM(SDL_SetTextureColorMod);
+    SYM(SDL_SetWindowFullscreen);
+    SYM(SDL_SetWindowPosition);
+    SYM(SDL_SetWindowSize);
+    SYM(SDL_SetWindowTitle);
+    SYM(SDL_ShowCursor);
+    SYM(SDL_ShowWindow);
+    SYM(SDL_StartTextInput);
+    SYM(SDL_StopTextInput);
+    SYM(SDL_UnlockSurface);
+    SYM(SDL_UpdateTexture);
+    SYM(SDL_UpdateWindowSurface);
+    SYM(SDL_UpdateWindowSurfaceRects);
+    SYM(SDL_WaitEvent);
+    SYM(SDL_WaitEventTimeout);
+    SYM(SDL_WarpMouseInWindow);
+    SYM(SDL_WasInit);
 
     /* 64-bit integer and conversion helpers */
     SYM(__divdi3);

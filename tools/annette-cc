@@ -62,7 +62,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 COMMON=(-m32 -ffreestanding -O2 -Wall -Wextra
         -fno-stack-protector -fno-pie -fno-pic -fno-builtin
-        -mno-sse -mno-mmx -msoft-float -fno-asynchronous-unwind-tables
+        -mno-sse -mno-mmx -fno-asynchronous-unwind-tables
         -fno-omit-frame-pointer)
 UCFLAGS=("${COMMON[@]}" -I"$ROOT/user/include")
 
@@ -70,6 +70,7 @@ LIBGCC="$("$CC" "${COMMON[@]}" -print-libgcc-file-name)"
 
 "$AS" --32 "$ROOT/user/lib/crt0.s" -o "$TMP/crt0.o"
 "$CC" "${UCFLAGS[@]}" -c "$ROOT/user/lib/libc.c" -o "$TMP/libc.o"
+"$CC" "${UCFLAGS[@]}" -c "$ROOT/user/sdl/sdl.c" -o "$TMP/sdl.o"
 
 OBJS=()
 idx=0
@@ -81,7 +82,7 @@ for s in "${SRCS[@]}"; do
 done
 
 "$LD" -m elf_i386 -T "$ROOT/user/user.ld" -nostdlib -z noexecstack \
-    "$TMP/crt0.o" "${OBJS[@]}" "$TMP/libc.o" "$LIBGCC" -o "$TMP/program.elf"
+    "$TMP/crt0.o" "${OBJS[@]}" "$TMP/sdl.o" "$TMP/libc.o" "$LIBGCC" -o "$TMP/program.elf"
 
 mkdir -p "$(dirname "$OUT")"
 "$OBJCOPY" -O binary "$TMP/program.elf" "$OUT"

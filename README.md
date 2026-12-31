@@ -44,15 +44,19 @@ format and system calls.
   10.0.2.15, gateway 10.0.2.2, DNS 10.0.2.3).
 - **Userland SDK**: freestanding i386 programs linked at `0x00800000`, packed
   into an embedded initrd, executed in ring 0 through `int 0x80` system calls.
-  Includes `crt0`, a small libc (`printf`, `readline`, string/memory helpers,
-  network wrappers), and example programs (`hello`, `calc`, `sysinfo`,
-  `keytest`, a `curl`-style HTTP client, and a tiny text-mode web browser).
+  Includes `crt0`, a freestanding libc with headers for stdio/stdlib/string/
+  ctype/unistd/fcntl/dirent/sys/stat/time/math/errno/assert (stdio streams,
+  formatted I/O, malloc, qsort, file/directory access, network wrappers),
+  and example programs (`hello`, `calc`, `sysinfo`, `keytest`, a `curl`-style
+  HTTP client, and a tiny text-mode web browser).
 - **In-OS C compiler**: bundled TinyCC 0.9.28rc runs as a userland program
   (`tcc`, also available as `cc`). It compiles C source from the initrd, ramfs
-  or a FAT disk in memory and runs it immediately, with built-in standard C
-  headers, `annette.h`, libc/stdio/math/setjmp helpers, x87 floating point and
-  64-bit integer support. There is no separate build step or compiler install
-  needed; edit or write a `.c` file inside AnnetteOS and run `tcc file.c`.
+  or a FAT disk in memory and runs it immediately, or emits a standalone static
+  ELF32 executable (`tcc -o prog.elf prog.c`) with entry `_start` at
+  `0x00800000` that the shell can run with `run prog.elf` or `./prog.elf`.
+  Built-in standard C headers, `annette.h`, libc/stdio/math/setjmp helpers,
+  x87 floating point and 64-bit integer support are included; no separate
+  build step or compiler install is needed.
 - **Scripts**: build wrapper, hybrid BIOS/UEFI ISO builder, QEMU launcher, USB
   installer (`--fat` writes the bootable FAT32 storage image), bootable FAT32
   VM/USB disk image builder, FAT image tools, program scaffolder,
@@ -96,7 +100,7 @@ kernel/
   arch/                    isr.s, idt.c, timer.c, power.c, program.s
   drivers/                 serial, vga, video, keyboard, mouse, pci, rtc, ata,
                            ahci, usbmsc, block (ATA/AHCI/USB block devices)
-  fs/initrd.c              Initrd reader + ramfs + unified fs lookup (FAT fallback)
+  fs/initrd.c              Initrd reader + ramfs + directory-aware VFS (FAT overlay)
   fs/fat.c                 FAT12/FAT16/FAT32 read/write filesystem + VFAT LFN
   gui/gui.c                Desktop, windows, apps, editor, Paint, Files, event loop
   gui/browser.c            GUI HTML/CSS browser (rendered in a window)
@@ -107,9 +111,10 @@ kernel/
   shell/shell.c            Shell parser and commands
 
 user/
-  include/annette.h        Syscall wrappers, types, libc prototypes
+  include/annette.h        Syscall wrappers and types; standard libc headers
   lib/crt0.s               Entry point: clears BSS, calls main(args), exits
-  lib/libc.c               Freestanding libc subset
+  lib/libc.c               Freestanding libc (stdio, malloc, files, dirent, math)
+  lib/tcc_crt0.s, tcc_crt.c Startup glue for standalone TinyCC-generated ELF
   user.ld                  User program linker script (base 0x00800000)
   programs/                hello.c, calc.c, sysinfo.c, keytest.c, curl.c, browser.c
   tcc/                     In-OS TinyCC port: driver, freestanding libc/OS shims,
@@ -117,9 +122,9 @@ user/
   files/                   Data files packed into the initrd (README.txt, hello.c)
 
 iso/boot/grub/grub.cfg     GRUB menu (graphics, text, safe modes)
-scripts/                   build.sh, make_iso.sh, run_vm.sh, install_usb.sh,
-                           make_vm_disk.sh, make_fat_disk.sh, export_fat.sh,
-                           new_program.sh
+scripts/                   build.sh, make_iso.sh, run_vm.sh, qemu_fat_vm.sh,
+                           install_usb.sh, make_vm_disk.sh, make_fat_disk.sh,
+                           export_fat.sh, new_program.sh
 tools/                     mkinitrd.py, mk_tcc_headers.py (embedded C headers),
                            annette-cc standalone compiler driver,
                            i686-annette-* compiler wrappers
@@ -140,9 +145,10 @@ make clean
 Outputs:
 
 - `build/annette.elf` - kernel with the initrd embedded
-- `build/initrd.img` - initrd archive (9 files, ~248 KB, including `tcc.bin`)
+- `build/initrd.img` - initrd archive (10 files, ~629 KB, including `tcc.bin` and `annette_rt.o`)
 - `build/user/*.bin` - flat userland binaries
-- `build/tcc/tcc.bin` - in-OS TinyCC compiler binary (~200 KB)
+- `build/user/annette_rt.o` - relocatable runtime linked into TinyCC ELF output
+- `build/tcc/tcc.bin` - in-OS TinyCC compiler binary (~263 KB)
 - `build/annetteos.iso` - bootable ISO (when the ISO target is used)
 
 Useful Makefile variables:
@@ -165,6 +171,14 @@ Useful Makefile variables:
 ./scripts/run_vm.sh --text --fat build/fat.img    # attach a FAT disk image
 ./scripts/run_vm.sh --fat build/fat.img --fat-export build/exported
 ./scripts/run_vm.sh --mem 256M
+
+# One-step FAT VM: create build/annette_fat.img if missing, seed it with
+# README.txt and /src/hello.c, boot QEMU with it attached, and export the
+# resulting FAT contents to build/annette_fat.files on exit.
+./scripts/qemu_fat_vm.sh --text
+./scripts/qemu_fat_vm.sh --headless --export build/fat_export
+./scripts/qemu_fat_vm.sh --create-only --force --type 32 --size 64
+./scripts/qemu_fat_vm.sh --dir ./my_sources --force
 ```
 
 `run_vm.sh` adds `-vga std -nic user,model=rtl8139 -no-reboot` and uses KVM
@@ -200,13 +214,13 @@ Shell commands (`help` lists them):
 | `clear` | Clear console or terminal window |
 | `echo <text>` | Print text |
 | `ls [path]`, `cat <file>`, `rm <file>` | List/show/remove initrd, ramfs and FAT files |
-| `pwd`, `cd [dir]` | Show/change the FAT working directory |
-| `mkdir <dir>`, `rmdir <dir>` | Create/remove FAT directories |
+| `pwd`, `cd [dir]` | Show/change the unified VFS working directory |
+| `mkdir <dir>`, `rmdir <dir>` | Create/remove directories (ramfs, with FAT overlay) |
 | `write <file> [text]`, `touch <file>` | Write/create files (FAT when mounted, else ramfs) |
-| `mv <src> <dst>` | Rename/move a FAT file or directory |
+| `mv <src> <dst>` | Rename/move a file or directory (ramfs or FAT) |
 | `fat [info\|sync]` | Show FAT volume details or flush cached metadata |
-| `run <prog> [args]` | Run a userland program (`run calc 12 + 30 * 2`) |
-| `tcc [opts] <file.c>`, `tcc -e '<C>'` | Compile and run C in memory (`cc` is an alias) |
+| `run <prog> [args]` | Run a flat `.bin` or static ELF program (`run calc 12 + 30 * 2`) |
+| `tcc [opts] <file.c>`, `tcc -e '<C>'` | Compile and run C in memory; add `-o out.elf` to write an executable |
 | `curl [options] <url>` | HTTP client example (`run curl` and `curl` are equivalent) |
 | `browser [opts] [url]` | Tiny text web browser (`browser <url>` and `web` also work) |
 | `edit [file]` | Open the GUI editor (Ctrl+S saves to ramfs) |
@@ -227,12 +241,14 @@ Shell commands (`help` lists them):
 ### In-OS C compiler (TinyCC)
 
 The bundled TinyCC 0.9.28rc port lives in `third_party/tinycc` and `user/tcc`.
-It is linked into a single freestanding flat binary (`tcc.bin`, about 200 KB,
-included in the initrd) and uses `libtcc`'s in-memory output mode: it parses,
+It is linked into a single freestanding flat binary (`tcc.bin`, included in the
+initrd). Without `-o`, it uses `libtcc`'s in-memory output mode: it parses,
 compiles and relocates the source inside the ring-0 userland address space,
-resolves `main`, runs it, and returns its exit code to the shell. Standard
-headers are compiled into `tcc.bin` as virtual files and conveniently
-available without a toolchain installation:
+resolves `main`, runs it, and returns its exit code to the shell. With
+`-o out.elf`, it links a static ELF32 executable against the embedded
+`annette_rt.o` runtime (libc + syscall shims, entry `_start` at `0x00800000`)
+and writes it through the VFS. Standard headers are compiled into `tcc.bin` as
+virtual files and available without a toolchain installation:
 
 ```text
 annette> tcc hello.c                 # sample source included in the initrd
@@ -242,6 +258,8 @@ annette> tcc -run hello.c            # -run is accepted for familiarity
 annette> tcc -Iinc -DEXTRA=55 -include stdio.h prog.c
 annette> tcc -e 'int main(void){ return 7; }'
 annette> tcc -include stdio.h -e 'int main(void){ printf("hi\n"); return 0; }'
+annette> tcc -o hello.elf hello.c      # emit standalone static ELF32
+annette> run hello.elf one two         # or: ./hello.elf one two
 ```
 
 Sources can come from the initrd (for example `hello.c` or `README.txt`),
@@ -252,13 +270,16 @@ and relative header paths are resolved against `-I` directories and the
 embedded headers. Programs receive `argc`/`argv` (the source file or `<eval>`
 is `argv[0]`). Supported options include `-I`, `-D`, `-U`, `-include`,
 `-isystem`, `-nostdinc`, `-w`, `-O*`, `-W*`, `-std=*`, `-f*`, `-m*`, `-g`,
-`-v`, and `-run`; there is intentionally no object/executable file output.
+`-v`, `-run`, and `-o <file.elf>` for standalone executable output. ELF output
+is static and single-process; there is no dynamic linker or separate object/
+library link step beyond the built-in runtime.
 
 Headers embedded in `tcc.bin` cover the usual freestanding C surface:
 `stddef.h`, `stdarg.h`, `stdbool.h`, `stdint.h`, `inttypes.h`, `limits.h`,
 `stdio.h`, `stdlib.h`, `string.h`, `ctype.h`, `errno.h`, `assert.h`,
-`setjmp.h`, `time.h`, `math.h`, `fcntl.h`, `unistd.h`, `sys/time.h`,
-`sys/mman.h`, and the AnnetteOS `annette.h` syscall API. Generated programs can
+`setjmp.h`, `time.h`, `math.h`, `fcntl.h`, `unistd.h`, `dirent.h`,
+`sys/stat.h`, `sys/time.h`, `sys/mman.h`, and the AnnetteOS `annette.h`
+syscall API. Generated programs can
 call the exported libc/stdio/string/malloc/qsort/printf/time/math/setjmp
 helpers, the `annette.h` syscalls, and 64-bit integer helpers. Floating point
 uses the x87 stack (no SSE/MMX is required); there is no paging, so generated
@@ -295,6 +316,31 @@ GUI notes:
   use the Brush/Eraser/Line/Rect tools, cycle brush sizes, and click Save
   (or press `Ctrl+S`) to store the canvas as `paint.img` in ramfs. `b`, `e`,
   `l`, `r`, `[` and `]` also select tools/sizes while Paint is focused.
+
+### Quick FAT VM
+
+`scripts/qemu_fat_vm.sh` wraps `make_fat_disk.sh` and `run_vm.sh` into one
+command. On first run it creates a FAT16 image at `build/annette_fat.img` and
+seeds it with `README.txt` and a `/src/hello.c` source file; later runs reuse
+that image so changes persist. Use `--force` to recreate it, `--dir DIR` to
+seed from a host folder, `--empty` for an empty image, or `--create-only` to
+prepare the image without booting. QEMU attaches it as an IDE disk and
+AnnetteOS mounts it as the writable filesystem (the boot log shows
+`fat: mounted FAT16 ...`). On exit the image is copied to
+`build/annette_fat.files/` (or the folder passed with `--export`). Inside the
+VM you can browse, write, create folders, and compile C directly on FAT:
+
+```text
+annette> ls
+annette> cd src
+annette> tcc -o hello.elf hello.c
+annette> run hello.elf one two
+annette> mkdir out
+annette> write out/note.txt hello from fat
+```
+
+`--type 32 --size 64` creates a FAT32 image instead (FAT32 requires at least
+about 33 MiB).
 
 ### FAT filesystem and persistent disk images
 
@@ -542,6 +588,17 @@ CSS, JavaScript, forms, images, IPv6 and non-HTTP schemes are not rendered
 | 12 | `SYS_NET_SEND` | `ebx` = handle, `ecx` = buffer, `edx` = length | bytes sent or negative error |
 | 13 | `SYS_NET_RECV` | `ebx` = handle, `ecx` = buffer, `edx` = max | bytes read (0 = EOF) or negative error |
 | 14 | `SYS_NET_CLOSE` | `ebx` = handle | 0 on success |
+| 15 | `SYS_GFX_OPEN` | `ebx` = `gfx_window_t *` | window handle or negative error |
+| 16 | `SYS_GFX_CLOSE` | `ebx` = handle | 0 |
+| 17 | `SYS_GFX_PRESENT` | `ebx` = handle, `ecx` = pixel buffer | 0 or negative error |
+| 18 | `SYS_GFX_POLL` | `ebx` = handle, `ecx` = `gfx_event_t *` | events or negative error |
+| 19 | `SYS_WRITEFILE` | `ebx` = path, `ecx` = data, `edx` = length | 0 on success, negative error |
+| 20 | `SYS_MKDIR` | `ebx` = path | 0 on success, negative error |
+| 21 | `SYS_RMDIR` | `ebx` = path | 0 on success, negative error |
+| 22 | `SYS_UNLINK` | `ebx` = path | 0 on success, negative error |
+| 23 | `SYS_READDIR` | `ebx` = path, `ecx` = `annette_dirent_t *`, `edx` = max | entry count or negative error |
+| 24 | `SYS_STAT` | `ebx` = path, `ecx` = `annette_stat_t *` | 0 on success, negative error |
+| 25 | `SYS_GETCWD` | `ebx` = buffer, `ecx` = size | 0 on success, negative error |
 
 The network syscalls are blocking and poll the NIC while waiting, so they
 also work from the GUI terminal (GUI events keep being pumped). IP addresses
@@ -560,8 +617,10 @@ kernel pumps GUI events during blocking waits (`SYS_GETCHAR`,
 
 Userland limitations: there is no paging or user-mode isolation; programs run
 in ring 0 with the kernel's flat segments, a single program runs at a time
-synchronously, and binaries must fit below `0x007F0000` (the heap ceiling)
-and are loaded at `0x00800000` with no relocation or dynamic linking.
+synchronously, and binaries are loaded at `0x00800000` (flat `.bin` images are
+copied there; static ELF32 programs have their `PT_LOAD` segments loaded at
+their link addresses within the 16 MiB user window). There is no dynamic
+linking.
 
 ## Cross-compilation and building binaries
 
@@ -616,7 +675,7 @@ automatically.
 |--------|---------|
 | `0x00100000` | Kernel loaded (`_kernel_start`), `.boot`/`.text`/`.rodata`/`.data`/`.initrd`/`.bss` |
 | `_kernel_end`..`0x007F0000` | Kernel heap (capped so user programs at `0x00800000` stay free) |
-| `0x00800000` | Userland flat binaries loaded here at run time |
+| `0x00800000` | Userland flat binaries / static ELF segments loaded here at run time |
 | `0x0011E000`-ish stack | 32 KiB kernel stack (in `.bss`, top at `stack_top`) |
 | `0x000B8000` | VGA text buffer fallback |
 | VBE LFB / GRUB fb | Linear framebuffer (physical address from PCI BAR0 or boot info) |
@@ -677,8 +736,10 @@ sorted; offsets point from the start of the image.
   out-of-order reassembly beyond duplicate trimming.
 - GUI redraws the whole screen on changes (software rendering, 8x8 font) and
   uses a fixed set of windows/apps.
-- Initrd is read-only at boot; the standalone editor saves to ramfs, while
-  files opened from the FAT File Manager save back to the FAT volume.
+- Initrd is read-only at boot; ramfs provides writable files and directories
+  (with a FAT overlay when a volume is mounted), and the standalone editor
+  saves to ramfs while files opened from the FAT File Manager save back to the
+  FAT volume.
 - FAT support accepts only 512-byte logical sectors; it mounts the first FAT
   volume found (no multi-volume mount table), has no FAT defragmentation or
   formatting, and does not support exFAT or NTFS. Only the shell/filesystem
@@ -687,12 +748,12 @@ sorted; offsets point from the start of the image.
   per disk); AHCI SATA and xHCI USB mass storage use 32-bit sector addresses
   (up to ~2 TiB). The USB driver handles one bulk-only mass-storage device on
   an xHCI root port (no hubs, EHCI/UHCI, USB HID or hotplug).
-- The in-OS TinyCC compiler only compiles and runs in memory (`TCC_OUTPUT_MEMORY`):
-  it cannot write object files, executables or libraries, there is no dynamic
-  linker or system linker for external `.a`/`.so` files, and the available
-  runtime is the built-in freestanding libc/AnnetteOS symbol table rather than
-  a full hosted C library. Compiled programs share the single ring-0 address
-  space and run synchronously to completion.
+- The in-OS TinyCC compiler runs code in memory or writes static single-file
+  ELF32 executables (`-o`) linked against the built-in freestanding libc/
+  AnnetteOS runtime. It does not produce separate object files, shared
+  libraries, archives, or dynamic executables, and its libc is a subset rather
+  than a full hosted C library. Compiled programs share the single ring-0
+  address space and run synchronously to completion.
 
 ## Troubleshooting
 

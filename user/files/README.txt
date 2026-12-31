@@ -15,21 +15,22 @@ includes:
   - A userland SDK: flat i386 binaries loaded at 0x00800000 and run in ring 0
     through int 0x80 system calls (hello, calc, sysinfo, keytest, curl, browser)
   - An in-OS TinyCC compiler (tcc/cc): compile and run C from the shell in
-    memory, with embedded standard headers and the AnnetteOS annette.h API
+    memory or emit standalone ELF executables (-o prog.elf), with embedded
+    standard headers, libc and the AnnetteOS annette.h API
   - A persistent FAT12/FAT16/FAT32 filesystem on IDE, AHCI SATA and xHCI USB
     disks (raw, MBR and GPT partitions, VFAT long file names,
     read/write/mkdir/rename/remove)
 
 Shell highlights
 ----------------
-  ls [path]              list initrd + ramfs files (and FAT cwd at root)
+  ls [path]              list initrd, ramfs and FAT files/directories
   cat README.txt         show a file
   fat info               show mounted FAT volume details
-  write note.txt hello   create/overwrite a FAT file (if a FAT disk is attached)
-  cd docs / pwd          change/show the FAT working directory
-  mkdir docs / rmdir docs  create/remove FAT directories
-  mv a.txt b.txt         rename a FAT file or directory
-  rm a.txt / touch x     delete a file / create an empty FAT file
+  write note.txt hello   create/overwrite a file (FAT if mounted, else ramfs)
+  cd docs / pwd          change/show the unified VFS working directory
+  mkdir docs / rmdir docs  create/remove directories (ramfs or FAT)
+  mv a.txt b.txt         rename/move a file or directory
+  rm a.txt / touch x     delete a file / create an empty file
   run hello              run userland program hello.bin
   run sysinfo            show system info via SYS_GETINFO
   run calc 12 + 30 * 2   calculate an expression
@@ -43,6 +44,8 @@ Shell highlights
   write r.c 'int main(void){return 5;}'
                          write a small source (shell line max 256 bytes)
   tcc r.c                compile and run ramfs/FAT source, print exit code
+  tcc -o r.elf r.c       write a standalone static ELF executable
+  run r.elf one two      execute it (or: ./r.elf one two)
   keys                   keyboard test program
   video list             list available video modes
   video set 1280x720     switch display mode

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Generate embedded virtual headers for the in-OS TinyCC app.
 
-Usage: mk_tcc_headers.py output.c header_dir
+Usage: mk_tcc_headers.py output.c header_dir [header_dir ...]
 
-Every file below header_dir is emitted as a byte array and registered in
-tcc_builtin_headers[] using its relative slash-separated path (for example
-"stdio.h" and "sys/time.h").  The generated table is linked into tcc.bin and
+Every file below the header directories is emitted as a byte array and
+registered in tcc_builtin_headers[] using its relative slash-separated path
+(for example "stdio.h", "sys/time.h" and "SDL2/SDL.h").  When roots overlap
+(for example user/tcc/prog_include and user/include both containing
+annette.h), the first root wins and later duplicates are ignored.  The generated table is linked into tcc.bin and
 served by the file shim in user/tcc/tcc_libc.c.
 """
 import pathlib
@@ -25,17 +27,22 @@ def emit_bytes(data: bytes) -> str:
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
+    if len(sys.argv) < 3:
         print(__doc__, file=sys.stderr)
         return 2
     out_path = pathlib.Path(sys.argv[1])
-    root = pathlib.Path(sys.argv[2])
+    roots = [pathlib.Path(a) for a in sys.argv[2:]]
     entries = []
-    for p in sorted(root.rglob("*")):
-        if not p.is_file():
-            continue
-        rel = p.relative_to(root).as_posix()
-        entries.append((rel, p.read_bytes()))
+    seen = set()
+    for root in roots:
+        for p in sorted(root.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(root).as_posix()
+            if rel in seen:
+                continue
+            seen.add(rel)
+            entries.append((rel, p.read_bytes()))
     if not entries:
         print("mk_tcc_headers: no headers found", file=sys.stderr)
         return 1

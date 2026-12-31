@@ -591,14 +591,18 @@ void srand(unsigned int seed) { rand_seed = seed; }
 /* filesystem / descriptors                                           */
 
 #define MAX_OPEN_FILES 32
-#define MAX_FILE_SIZE (512u * 1024u)
+#define MAX_FILE_SIZE (2u * 1024u * 1024u)
 
 typedef struct {
-    const unsigned char *data;
+    unsigned char *data;
     unsigned int size;
     unsigned int pos;
+    unsigned int cap;
     int used;
     int owned;
+    int writable;
+    int append;
+    char path[160];
 } OpenFile;
 
 static OpenFile files[MAX_OPEN_FILES];
@@ -682,30 +686,53 @@ static OpenFile *get_open_file(int fd) {
 
 int open(const char *path, int flags, ...) {
     if (!path) { errno = EINVAL; return -1; }
-    if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) {
-        errno = EACCES;
-        return -1;
-    }
     int fd = open_file_slot();
     if (fd < 0) return -1;
     OpenFile *of = &files[fd - 3];
     memset(of, 0, sizeof(*of));
+
+    int writable = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
     unsigned char *buf = (unsigned char *)malloc(MAX_FILE_SIZE);
     if (!buf) { errno = ENOMEM; return -1; }
+
+    if (writable) {
+        int n = -1;
+        if (!(flags & O_TRUNC))
+            n = try_read_os_file(path, buf, MAX_FILE_SIZE);
+        if (n < 0 && !(flags & O_CREAT)) {
+            free(buf);
+            errno = ENOENT;
+            return -1;
+        }
+        of->data = buf;
+        of->size = (n > 0) ? (unsigned int)n : 0;
+        of->cap = MAX_FILE_SIZE;
+        of->append = (flags & O_APPEND) != 0;
+        of->pos = of->append ? of->size : 0;
+        of->used = 1;
+        of->owned = 1;
+        of->writable = 1;
+        strncpy(of->path, path, sizeof(of->path) - 1);
+        return fd;
+    }
+
     int n = try_read_os_file(path, buf, MAX_FILE_SIZE);
     if (n >= 0) {
         of->data = buf;
         of->size = (unsigned int)n;
+        of->cap = MAX_FILE_SIZE;
         of->pos = 0;
         of->used = 1;
         of->owned = 1;
+        strncpy(of->path, path, sizeof(of->path) - 1);
         return fd;
     }
     free(buf);
     const BuiltinHeader *bh = find_builtin_header(path);
     if (bh) {
-        of->data = (const unsigned char *)bh->data;
+        of->data = (unsigned char *)bh->data;
         of->size = bh->size;
+        of->cap = bh->size;
         of->pos = 0;
         of->used = 1;
         of->owned = 0;
@@ -718,9 +745,16 @@ int open(const char *path, int flags, ...) {
 int close(int fd) {
     OpenFile *of = get_open_file(fd);
     if (!of) { errno = EBADF; return -1; }
-    if (of->owned) free((void *)of->data);
+    int rc = 0;
+    if (of->writable) {
+        if (sys_writefile(of->path, of->data, of->size) != 0) {
+            errno = EIO;
+            rc = -1;
+        }
+    }
+    if (of->owned) free(of->data);
     memset(of, 0, sizeof(*of));
-    return 0;
+    return rc;
 }
 
 ssize_t read(int fd, void *buf, size_t count) {
@@ -746,9 +780,24 @@ ssize_t write(int fd, const void *buf, size_t count) {
         int r = sys_write((const char *)buf, (uint32_t)count);
         return r < 0 ? -1 : (ssize_t)r;
     }
-    /* User-visible fd 0/1/2 and any other descriptor stream to the console. */
-    int r = sys_write((const char *)buf, (uint32_t)count);
-    return r < 0 ? -1 : (ssize_t)r;
+    OpenFile *of = get_open_file(fd);
+    if (of && of->writable) {
+        if (of->append) of->pos = of->size;
+        if (of->pos > of->cap || count > of->cap - of->pos) {
+            errno = ENOSPC;
+            return -1;
+        }
+        if (count) memcpy(of->data + of->pos, buf, count);
+        of->pos += (unsigned int)count;
+        if (of->pos > of->size) of->size = of->pos;
+        return (ssize_t)count;
+    }
+    if (fd == 0) {
+        int r = sys_write((const char *)buf, (uint32_t)count);
+        return r < 0 ? -1 : (ssize_t)r;
+    }
+    errno = EBADF;
+    return -1;
 }
 
 off_t lseek(int fd, off_t offset, int whence) {
@@ -760,32 +809,61 @@ off_t lseek(int fd, off_t offset, int whence) {
     else if (whence == SEEK_END) np = (long)of->size + offset;
     else { errno = EINVAL; return -1; }
     if (np < 0) { errno = EINVAL; return -1; }
-    if (np > (long)of->size) np = of->size;
+    if (!of->writable && np > (long)of->size) np = of->size;
+    if (of->writable && np > (long)of->cap) { errno = EINVAL; return -1; }
     of->pos = (unsigned int)np;
     return np;
 }
 
-int unlink(const char *path) { (void)path; errno = EACCES; return -1; }
+int unlink(const char *path) {
+    if (!path) { errno = EINVAL; return -1; }
+    if (sys_unlink(path) != 0) { errno = ENOENT; return -1; }
+    return 0;
+}
 int remove(const char *path) { return unlink(path); }
-int rename(const char *a, const char *b) { (void)a; (void)b; errno = EACCES; return -1; }
-int mkdir(const char *path, int mode) { (void)path; (void)mode; errno = EACCES; return -1; }
-int rmdir(const char *path) { (void)path; errno = EACCES; return -1; }
+int rename(const char *a, const char *b) {
+    if (!a || !b) { errno = EINVAL; return -1; }
+    int in = open(a, O_RDONLY);
+    if (in < 0) return -1;
+    OpenFile *src = get_open_file(in);
+    int out = open(b, O_WRONLY | O_CREAT | O_TRUNC);
+    if (out < 0) { close(in); return -1; }
+    ssize_t n = write(out, src->data, src->size);
+    int c1 = close(out);
+    close(in);
+    if (n < 0 || c1 != 0) return -1;
+    sys_unlink(a);
+    return 0;
+}
+int mkdir(const char *path, int mode) {
+    (void)mode;
+    if (!path || sys_mkdir(path) != 0) { errno = EEXIST; return -1; }
+    return 0;
+}
+int rmdir(const char *path) {
+    if (!path || sys_rmdir(path) != 0) { errno = ENOENT; return -1; }
+    return 0;
+}
 int access(const char *path, int mode) {
     (void)mode;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    close(fd);
-    return 0;
+    char *tmp = (char *)malloc(sizeof(annette_stat_t));
+    if (!tmp) return -1;
+    int r = sys_stat_path(path, (annette_stat_t *)tmp);
+    free(tmp);
+    return r == 0 ? 0 : -1;
 }
 int isatty(int fd) { return fd >= 0 && fd <= 2; }
 char *getcwd(char *buf, size_t size) {
+    char tmp[160];
+    if (sys_getcwd(tmp, sizeof(tmp)) != 0) return NULL;
     if (!buf) {
-        buf = (char *)malloc(2);
-        if (buf) { buf[0] = '/'; buf[1] = 0; }
+        buf = (char *)malloc(strlen(tmp) + 1);
+        if (!buf) return NULL;
+        strcpy(buf, tmp);
         return buf;
     }
-    if (size < 2) return NULL;
-    buf[0] = '/'; buf[1] = 0;
+    if (size < strlen(tmp) + 1) { errno = ERANGE; return NULL; }
+    strcpy(buf, tmp);
     return buf;
 }
 char *getenv(const char *name) { (void)name; return NULL; }
@@ -800,9 +878,71 @@ char *realpath(const char *path, char *resolved_path) {
 int system(const char *command) { (void)command; return -1; }
 
 int stat(const char *path, void *buf) {
-    (void)path; (void)buf; errno = ENOENT; return -1;
+    if (!path || !buf) { errno = EINVAL; return -1; }
+    annette_stat_t st;
+    memset(&st, 0, sizeof(st));
+    if (sys_stat_path(path, &st) != 0 || !st.exists) {
+        errno = ENOENT;
+        return -1;
+    }
+    uint32_t *out = (uint32_t *)buf;
+    out[0] = st.size;
+    out[1] = st.is_dir ? 0040000u : 0100000u;
+    out[2] = st.is_dir;
+    out[3] = st.is_fat;
+    return 0;
 }
-int fstat(int fd, void *buf) { (void)fd; (void)buf; errno = EBADF; return -1; }
+int fstat(int fd, void *buf) {
+    OpenFile *of = get_open_file(fd);
+    if (!of || !buf) { errno = EBADF; return -1; }
+    uint32_t *out = (uint32_t *)buf;
+    out[0] = of->size;
+    out[1] = 0100000u;
+    out[2] = 0;
+    out[3] = 0;
+    return 0;
+}
+
+struct __dirstream {
+    annette_dirent_t entries[64];
+    int count;
+    int pos;
+};
+
+struct dirent {
+    char d_name[256];
+    unsigned char d_type;
+    unsigned int d_size;
+};
+
+struct __dirstream *opendir(const char *name) {
+    if (!name) { errno = EINVAL; return NULL; }
+    struct __dirstream *d = (struct __dirstream *)malloc(sizeof(*d));
+    if (!d) return NULL;
+    memset(d, 0, sizeof(*d));
+    int n = sys_readdir(name, d->entries, 64);
+    if (n < 0) { free(d); errno = ENOENT; return NULL; }
+    d->count = n;
+    d->pos = 0;
+    return d;
+}
+
+struct dirent *readdir(struct __dirstream *dirp) {
+    static struct dirent de;
+    if (!dirp || dirp->pos >= dirp->count) return NULL;
+    annette_dirent_t *e = &dirp->entries[dirp->pos++];
+    memset(&de, 0, sizeof(de));
+    strncpy(de.d_name, e->name, sizeof(de.d_name) - 1);
+    de.d_type = e->is_dir ? 4 : 8;
+    de.d_size = e->size;
+    return &de;
+}
+
+int closedir(struct __dirstream *dirp) {
+    if (!dirp) { errno = EINVAL; return -1; }
+    free(dirp);
+    return 0;
+}
 
 /* ------------------------------------------------------------------ */
 /* FILE streams and printf                                            */
@@ -838,12 +978,11 @@ FILE *fdopen(int fd, const char *mode) {
 }
 
 FILE *fopen(const char *path, const char *mode) {
-    if (!mode) return NULL;
+    if (!path || !mode) return NULL;
     int flags = O_RDONLY;
-    if (mode[0] == 'w' || mode[0] == 'a' || strchr(mode, '+')) {
-        errno = EACCES;
-        return NULL;
-    }
+    if (mode[0] == 'w') flags = O_WRONLY | O_CREAT | O_TRUNC;
+    else if (mode[0] == 'a') flags = O_WRONLY | O_CREAT | O_APPEND;
+    else if (strchr(mode, '+')) flags = O_RDWR | O_CREAT;
     int fd = open(path, flags);
     if (fd < 0) return NULL;
     FILE *f = fdopen(fd, mode);

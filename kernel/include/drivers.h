@@ -37,9 +37,12 @@ void timer_sleep_ms(uint32_t ms);
 #define KEY_BACKSPACE '\b'
 
 typedef void (*key_listener_t)(int key);
+typedef void (*key_release_listener_t)(int key);
 void keyboard_init(void);
 void keyboard_set_listener(key_listener_t listener);
+void keyboard_set_release_listener(key_release_listener_t listener);
 int keyboard_getchar(void);              /* non-blocking, -1 if empty */
+int keyboard_get_release(void);          /* non-blocking key-up, -1 if empty */
 int keyboard_getchar_blocking(void);
 void keyboard_handler(void);
 
